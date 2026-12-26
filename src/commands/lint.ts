@@ -1,10 +1,12 @@
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import pc from "picocolors";
+import { isMap, parseDocument } from "yaml";
 import {
   discoverSkills,
   extractMarkdownLinks,
   isValidKebabCase,
-  parseSkillFile,
+  parseSkillContent,
   STANDARD_FRONTMATTER_KEYS,
   type ParsedSkill,
 } from "../parser.js";
@@ -29,6 +31,7 @@ export interface SkillLintResult {
   errors: number;
   warnings: number;
   diagnostics: LintDiagnostic[];
+  fixes?: string[];
 }
 
 export interface LintSummary {
@@ -38,13 +41,23 @@ export interface LintSummary {
   failed: number;
   errorCount: number;
   warningCount: number;
+  fixedCount?: number;
+  dryRun?: boolean;
   results: SkillLintResult[];
 }
 
 export interface LintOptions {
   cwd?: string;
   json?: boolean;
+  fix?: boolean;
+  dryRun?: boolean;
   silent?: boolean;
+}
+
+export interface AutoFixResult {
+  content: string;
+  fixes: string[];
+  changed: boolean;
 }
 
 const MIN_DESCRIPTION_LENGTH = 20;
@@ -66,6 +79,155 @@ function isResourceRelativeLink(target: string): boolean {
     normalized === "references" ||
     normalized.startsWith("references/")
   );
+}
+
+function serializeYamlDocument(doc: ReturnType<typeof parseDocument>): string {
+  return doc
+    .toString({ indent: 2, lineWidth: 0 })
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/, ""))
+    .join("\n")
+    .replace(/\n+$/, "");
+}
+
+/**
+ * Applies safe, non-destructive automatic fixes to a SKILL.md file:
+ * - Normalizes line endings to LF (and removes leading UTF-8 BOM)
+ * - Normalizes invalid/mismatched `name` frontmatter field to strict kebab-case
+ *   matching the parent folder name (only when the folder name itself is valid kebab-case)
+ * - Normalizes inconsistent YAML frontmatter formatting and delimiters
+ * - Trims trailing whitespace across frontmatter and markdown body
+ */
+export function autoFixSkillContent(
+  rawContent: string,
+  folderName: string
+): AutoFixResult {
+  const fixes: string[] = [];
+
+  const hasBom = rawContent.startsWith("\uFEFF");
+  const withoutBom = hasBom ? rawContent.slice(1) : rawContent;
+  const hasCr = /\r/.test(withoutBom);
+  const normalized = withoutBom.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+  if (hasBom && hasCr) {
+    fixes.push("UTF-8 BOM and line endings (normalized to LF)");
+  } else if (hasBom) {
+    fixes.push("leading UTF-8 BOM");
+  } else if (hasCr) {
+    fixes.push("line endings (normalized to LF)");
+  }
+
+  const hadTrailingNewline = normalized.endsWith("\n");
+  const rawLines = normalized.split("\n");
+  if (hadTrailingNewline) {
+    rawLines.pop();
+  }
+
+  let outputLines: string[];
+
+  // Check for a delimited YAML frontmatter block
+  let closingIndex = -1;
+  if (rawLines.length > 0 && rawLines[0]?.trim() === "---") {
+    for (let i = 1; i < rawLines.length; i++) {
+      const trimmed = rawLines[i]?.trim();
+      if (trimmed === "---" || trimmed === "...") {
+        closingIndex = i;
+        break;
+      }
+    }
+  }
+
+  if (closingIndex !== -1) {
+    const openingDelimiter = rawLines[0] ?? "---";
+    const closingDelimiter = rawLines[closingIndex] ?? "---";
+    const fmLines = rawLines.slice(1, closingIndex);
+    const bodyLines = rawLines.slice(closingIndex + 1);
+    const rawFm = fmLines.join("\n");
+
+    let nextFm = rawFm;
+    const doc = parseDocument(rawFm);
+    const delimitersDirty =
+      openingDelimiter !== "---" || closingDelimiter !== "---";
+
+    if (doc.errors.length === 0 && isMap(doc.contents)) {
+      const formattedBeforeName = serializeYamlDocument(doc);
+      const yamlFormattingChanged =
+        formattedBeforeName !== rawFm || delimitersDirty;
+
+      if (isValidKebabCase(folderName)) {
+        const rawName = doc.get("name");
+        if (typeof rawName !== "string" || rawName.trim().length === 0) {
+          doc.set("name", folderName);
+          fixes.push(
+            `missing frontmatter "name" -> "${folderName}" to match parent directory`
+          );
+        } else {
+          const trimmedName = rawName.trim();
+          if (!isValidKebabCase(trimmedName) || trimmedName !== folderName) {
+            doc.set("name", folderName);
+            fixes.push(
+              `frontmatter "name" ("${trimmedName}" -> "${folderName}") to match parent directory`
+            );
+          }
+        }
+      }
+
+      if (yamlFormattingChanged) {
+        fixes.push("YAML frontmatter formatting");
+      }
+
+      nextFm = serializeYamlDocument(doc);
+    } else {
+      // Non-destructive fallback when YAML has syntax errors: trim trailing whitespace only
+      const trimmedFmLines = fmLines.map((line) => line.replace(/[ \t]+$/, ""));
+      if (trimmedFmLines.some((line, idx) => line !== fmLines[idx])) {
+        nextFm = trimmedFmLines.join("\n");
+        fixes.push("trailing whitespace");
+      }
+      if (delimitersDirty) {
+        fixes.push("YAML frontmatter formatting");
+      }
+    }
+
+    let bodyTrailingTrimmed = false;
+    const cleanedBodyLines = bodyLines.map((line) => {
+      const cleaned = line.replace(/[ \t]+$/, "");
+      if (cleaned !== line) {
+        bodyTrailingTrimmed = true;
+      }
+      return cleaned;
+    });
+
+    if (bodyTrailingTrimmed && !fixes.includes("trailing whitespace")) {
+      fixes.push("trailing whitespace");
+    }
+
+    const nextFmLines = nextFm.length > 0 ? nextFm.split("\n") : [];
+    outputLines = ["---", ...nextFmLines, "---", ...cleanedBodyLines];
+  } else {
+    let anyTrimmed = false;
+    outputLines = rawLines.map((line) => {
+      const cleaned = line.replace(/[ \t]+$/, "");
+      if (cleaned !== line) {
+        anyTrimmed = true;
+      }
+      return cleaned;
+    });
+    if (anyTrimmed) {
+      fixes.push("trailing whitespace");
+    }
+  }
+
+  const rebuilt =
+    outputLines.join("\n") + (hadTrailingNewline ? "\n" : "");
+  const changed = rebuilt !== rawContent;
+
+  return {
+    content: rebuilt,
+    fixes: changed ? fixes : [],
+    changed,
+  };
 }
 
 export async function lintSkill(
@@ -214,6 +376,8 @@ export async function lintDirectory(
   const { config } = await loadConfig(cwd);
   const targetDirRel = dirArg ?? config.sourceDir;
   const targetDirAbs = path.resolve(cwd, targetDirRel);
+  const useFix = Boolean(options.fix);
+  const dryRun = Boolean(options.dryRun);
 
   const discovered = await discoverSkills(targetDirAbs);
   if (discovered.length === 0) {
@@ -223,9 +387,31 @@ export async function lintDirectory(
   }
 
   const results: SkillLintResult[] = [];
+  let fixedCount = 0;
+
   for (const item of discovered) {
-    const parsed = await parseSkillFile(item.skillFile);
+    const rawContent = await readFile(item.skillFile, "utf8");
+    let effectiveContent = rawContent;
+    let appliedFixes: string[] | undefined;
+
+    if (useFix) {
+      const folderName = path.basename(item.skillDir);
+      const fixResult = autoFixSkillContent(rawContent, folderName);
+      appliedFixes = fixResult.fixes;
+      if (fixResult.changed) {
+        effectiveContent = fixResult.content;
+        fixedCount += fixResult.fixes.length;
+        if (!dryRun) {
+          await writeFile(item.skillFile, fixResult.content, "utf8");
+        }
+      }
+    }
+
+    const parsed = parseSkillContent(effectiveContent, item.skillFile);
     const result = await lintSkill(parsed, cwd);
+    if (useFix) {
+      result.fixes = appliedFixes ?? [];
+    }
     results.push(result);
   }
 
@@ -241,6 +427,7 @@ export async function lintDirectory(
     failed,
     errorCount,
     warningCount,
+    ...(useFix ? { fixedCount, dryRun } : {}),
     results,
   };
 
@@ -256,9 +443,13 @@ export async function lintDirectory(
 }
 
 function printLintSummary(summary: LintSummary): void {
+  const dryRunBadge = summary.dryRun
+    ? ` ${pc.bgYellow(pc.black(" DRY RUN "))}`
+    : "";
+
   console.log();
   console.log(
-    `${pc.bold("skillguard lint")} ${pc.dim("·")} scanning ${pc.cyan(summary.directory)} ${pc.dim(`(${summary.totalSkills} skill${summary.totalSkills === 1 ? "" : "s"})`)}`
+    `${pc.bold("skillguard lint")} ${pc.dim("·")} scanning ${pc.cyan(summary.directory)} ${pc.dim(`(${summary.totalSkills} skill${summary.totalSkills === 1 ? "" : "s"})`)}${dryRunBadge}`
   );
   console.log();
 
@@ -274,9 +465,17 @@ function printLintSummary(summary: LintSummary): void {
       `  ${badge} ${pc.bold(result.skill)} ${pc.dim(result.relativePath)}`
     );
 
+    if (result.fixes && result.fixes.length > 0) {
+      for (const fix of result.fixes) {
+        const prefix = summary.dryRun
+          ? `${ICONS.note} ${pc.cyan("Would fix")}`
+          : `${ICONS.success} ${pc.green("Fixed")}`;
+        console.log(`         ${prefix} ${fix}.`);
+      }
+    }
+
     for (const diag of result.diagnostics) {
-      const icon =
-        diag.severity === "error" ? ICONS.error : ICONS.warning;
+      const icon = diag.severity === "error" ? ICONS.error : ICONS.warning;
       const loc = diag.line !== undefined ? pc.dim(`L${diag.line} `) : "";
       const ruleTag = pc.dim(`[${diag.rule}]`);
       console.log(`         ${icon} ${loc}${diag.message} ${ruleTag}`);
@@ -286,16 +485,36 @@ function printLintSummary(summary: LintSummary): void {
   console.log();
   const errorStr =
     summary.errorCount > 0
-      ? pc.red(`${summary.errorCount} error${summary.errorCount === 1 ? "" : "s"}`)
+      ? pc.red(
+          `${summary.errorCount} error${summary.errorCount === 1 ? "" : "s"}`
+        )
       : pc.green("0 errors");
   const warnStr =
     summary.warningCount > 0
-      ? pc.yellow(`${summary.warningCount} warning${summary.warningCount === 1 ? "" : "s"}`)
+      ? pc.yellow(
+          `${summary.warningCount} warning${summary.warningCount === 1 ? "" : "s"}`
+        )
       : pc.dim("0 warnings");
 
+  const summaryParts = [
+    `${summary.totalSkills} skill${summary.totalSkills === 1 ? "" : "s"} checked`,
+  ];
+
+  if (summary.fixedCount !== undefined) {
+    const fixVerb = summary.dryRun ? "would auto-fix" : "auto-fixed";
+    const fixStr =
+      summary.fixedCount > 0
+        ? pc.green(`${summary.fixedCount} ${fixVerb}`)
+        : pc.dim(`0 ${fixVerb}`);
+    summaryParts.push(fixStr);
+  }
+
+  summaryParts.push(errorStr, warnStr);
+
   const icon = summary.errorCount > 0 ? ICONS.error : ICONS.success;
+  const dryRunNote = summary.dryRun ? pc.dim(" (no files modified)") : "";
   console.log(
-    `${icon} ${summary.totalSkills} skill${summary.totalSkills === 1 ? "" : "s"} checked ${pc.dim("·")} ${errorStr} ${pc.dim("·")} ${warnStr}`
+    `${icon} ${summaryParts.join(pc.dim(" · "))}${dryRunNote}`
   );
   console.log();
 }

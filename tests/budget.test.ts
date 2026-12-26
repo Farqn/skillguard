@@ -42,7 +42,7 @@ describe("budgetDirectory & renderBudgetTable", () => {
       silent: true,
     });
 
-    expect(summary.totalSkills).toBe(2);
+    expect(summary.totalSkills).toBe(3);
     expect(summary.totals.metadataTokens).toBe(
       summary.skills.reduce((sum, s) => sum + s.metadataTokens, 0)
     );

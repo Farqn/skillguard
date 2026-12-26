@@ -4,6 +4,8 @@ import pkg from "../package.json";
 import { budgetDirectory } from "./commands/budget.js";
 import { initSkill } from "./commands/init.js";
 import { lintDirectory } from "./commands/lint.js";
+import { scanDirectory } from "./commands/scan.js";
+import { checkStatus } from "./commands/status.js";
 import { syncSkills } from "./commands/sync.js";
 import { ALL_AGENT_IDS } from "./registry.js";
 import { ICONS } from "./utils/icons.js";
@@ -77,13 +79,83 @@ program
   .command("lint")
   .description("Validate SKILL.md files against the open Agent Skills specification")
   .argument("[dir]", "Directory containing skills (default: sourceDir from config or .skills)")
+  .option("--fix", "Automatically apply safe, non-destructive fixes")
+  .option("--dry-run", "Preview auto-fixes without modifying files (use with --fix)")
   .option("--json", "Output lint diagnostics as JSON")
-  .action(async (dir: string | undefined, opts: { json?: boolean }) => {
-    const summary = await lintDirectory(dir, { json: opts.json });
-    if (summary.errorCount > 0) {
-      process.exitCode = 1;
+  .action(
+    async (
+      dir: string | undefined,
+      opts: { fix?: boolean; dryRun?: boolean; json?: boolean }
+    ) => {
+      const summary = await lintDirectory(dir, {
+        fix: opts.fix,
+        dryRun: opts.dryRun,
+        json: opts.json,
+      });
+      if (summary.errorCount > 0) {
+        process.exitCode = 1;
+      }
     }
-  });
+  );
+
+program
+  .command("scan")
+  .description(
+    "Audit skills (SKILL.md, scripts/, references/) for security risks and prompt injection"
+  )
+  .argument("[dir]", "Directory containing skills (default: sourceDir from config or .skills)")
+  .option(
+    "--fail-on <severity>",
+    "Exit with code 1 if findings meet or exceed severity (critical, high, medium, low)",
+    "high"
+  )
+  .option("--json", "Output security scan report as JSON")
+  .action(
+    async (
+      dir: string | undefined,
+      opts: { failOn?: string; json?: boolean }
+    ) => {
+      const summary = await scanDirectory(dir, {
+        failOn: opts.failOn,
+        json: opts.json,
+      });
+      if (summary.shouldFail) {
+        process.exitCode = 1;
+      }
+    }
+  );
+
+program
+  .command("status")
+  .description("Show sync health across configured target coding agent directories")
+  .option("-s, --source <dir>", "Source skills directory (overrides skillguard.json)")
+  .option(
+    "-a, --agents <list>",
+    `Comma-separated target agents (${ALL_AGENT_IDS.join(", ")})`
+  )
+  .option("--all", "Check all supported coding agents")
+  .option(
+    "--include-optional",
+    "Also inspect optional secondary directories (e.g. .agents/skills for Antigravity)"
+  )
+  .option("--json", "Output sync status report as JSON")
+  .action(
+    async (opts: {
+      source?: string;
+      agents?: string;
+      all?: boolean;
+      includeOptional?: boolean;
+      json?: boolean;
+    }) => {
+      await checkStatus({
+        source: opts.source,
+        agents: opts.agents ? [opts.agents] : undefined,
+        all: opts.all,
+        includeOptional: opts.includeOptional,
+        json: opts.json,
+      });
+    }
+  );
 
 program
   .command("budget")

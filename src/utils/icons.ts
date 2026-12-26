@@ -9,4 +9,5 @@ export const ICONS = {
   warning: pc.yellow("!"),
   success: pc.green("✓"),
   info: pc.yellow("•"),
+  note: pc.cyan("i"),
 } as const;
