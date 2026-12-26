@@ -277,7 +277,9 @@ describe("skillguard hook", () => {
       });
       await writeFile(path.join(mainRepo, "README.md"), "init\n", "utf8");
       await execFileAsync("git", ["add", "README.md"], { cwd: mainRepo });
-      await execFileAsync("git", ["commit", "-m", "init"], { cwd: mainRepo });
+      await execFileAsync("git", ["commit", "--no-gpg-sign", "-m", "init"], {
+        cwd: mainRepo,
+      });
 
       const wtParent = await createMockRepo(false);
       const wtDir = path.join(wtParent, "wt-branch");
@@ -322,6 +324,17 @@ describe("skillguard hook", () => {
       installHook({ cwd: pyRepo, silent: true })
     ).rejects.toThrow(/non-shell|python3/i);
     expect(await readFile(pyHookPath, "utf8")).toBe(pyScript);
+
+    // 3. UTF-8 BOM-prefixed non-shell hook must also be refused
+    const bomPyRepo = await createMockRepo(true);
+    const bomPyHookPath = path.join(bomPyRepo, ".git", "hooks", "pre-commit");
+    const bomPyScript = "\uFEFF#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n";
+    await writeFile(bomPyHookPath, bomPyScript, "utf8");
+
+    await expect(
+      installHook({ cwd: bomPyRepo, silent: true })
+    ).rejects.toThrow(/non-shell|python3/i);
+    expect(await readFile(bomPyHookPath, "utf8")).toBe(bomPyScript);
   });
 
   it("supports --no-ignore in hook install and buildManagedHookBlock", async () => {

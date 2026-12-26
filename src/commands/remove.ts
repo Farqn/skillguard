@@ -17,6 +17,7 @@ import {
 } from "../security/lockfile.js";
 import { validateSkillNameSafe } from "../utils/fetch-source.js";
 import {
+  clearManagedCopyRecord,
   lstatSafe,
   normalizePathForCompare,
   pathExists,
@@ -163,6 +164,7 @@ export async function removeSkill(
       if (isExactCopy) {
         if (!dryRun) {
           await removeEntry(entryAbs);
+          await clearManagedCopyRecord(entryAbs);
         }
         agentCleanups.push({
           targetDir: target.dir,

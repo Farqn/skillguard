@@ -14,7 +14,7 @@ import { lockSkills } from "../src/commands/lock.js";
 import { removeSkill } from "../src/commands/remove.js";
 import { syncSkills } from "../src/commands/sync.js";
 import { LOCKFILE_FILENAME, readLockfile } from "../src/security/lockfile.js";
-import { pathExists } from "../src/utils/fs.js";
+import { pathExists, SYNC_MANIFEST_FILENAME } from "../src/utils/fs.js";
 
 const tempDirs: string[] = [];
 
@@ -116,6 +116,16 @@ describe("skillguard remove", () => {
     const lockAfter = await readLockfile(path.join(cwd, LOCKFILE_FILENAME));
     expect(lockAfter!.skills["target-skill"]).toBeUndefined();
     expect(lockAfter!.skills["keep-skill"]).toBeDefined();
+
+    // Sync manifest in .cursor/skills also pruned target-skill while keeping keep-skill
+    const cursorManifest = JSON.parse(
+      await readFile(
+        path.join(cwd, ".cursor", "skills", SYNC_MANIFEST_FILENAME),
+        "utf8"
+      )
+    ) as { managed: Record<string, unknown> };
+    expect(cursorManifest.managed["target-skill"]).toBeUndefined();
+    expect(cursorManifest.managed["keep-skill"]).toBeDefined();
   });
 
   it("supports --dry-run without deleting any files or modifying the lockfile", async () => {

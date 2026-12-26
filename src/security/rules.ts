@@ -950,7 +950,8 @@ function detectDownloadAndExecuteFindings(
   const findings: SecurityFinding[] = [];
   const isScript = fileType === "script";
   let inCodeFence = false;
-  let activeFenceMarker = "";
+  let activeFenceChar = "";
+  let activeFenceLen = 0;
   let trackedDownloads: DownloadEvent[] = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -960,18 +961,31 @@ function detectDownloadAndExecuteFindings(
 
     if (!isScript) {
       const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
-      if (fenceMatch) {
-        const markerChar = fenceMatch[1]![0]!;
+      if (fenceMatch && fenceMatch[1]) {
+        const marker = fenceMatch[1];
+        const markerChar = marker[0]!;
+        const restAfterMarker = trimmed.slice(marker.length);
         if (!inCodeFence) {
-          inCodeFence = true;
-          activeFenceMarker = markerChar;
-          trackedDownloads = [];
-        } else if (markerChar === activeFenceMarker) {
+          const isValidOpen =
+            markerChar !== "`" || !restAfterMarker.includes("`");
+          if (isValidOpen) {
+            inCodeFence = true;
+            activeFenceChar = markerChar;
+            activeFenceLen = marker.length;
+            trackedDownloads = [];
+            continue;
+          }
+        } else if (
+          markerChar === activeFenceChar &&
+          marker.length >= activeFenceLen &&
+          restAfterMarker.trim().length === 0
+        ) {
           inCodeFence = false;
-          activeFenceMarker = "";
+          activeFenceChar = "";
+          activeFenceLen = 0;
           trackedDownloads = [];
+          continue;
         }
-        continue;
       }
     }
 
@@ -1195,23 +1209,31 @@ export function scanFileContentWithMeta(
       const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
       if (fenceMatch && fenceMatch[1]) {
         const marker = fenceMatch[1];
+        const markerChar = marker[0] ?? "`";
+        const restAfterMarker = trimmed.slice(marker.length);
         if (!inCodeFence) {
-          inCodeFence = true;
-          activeFenceChar = marker[0] ?? "`";
-          activeFenceLen = marker.length;
-          blockSecretLine = null;
-          blockNetworkLine = null;
-          blockSameLineDetected = false;
+          const isValidOpen =
+            markerChar !== "`" || !restAfterMarker.includes("`");
+          if (isValidOpen) {
+            inCodeFence = true;
+            activeFenceChar = markerChar;
+            activeFenceLen = marker.length;
+            blockSecretLine = null;
+            blockNetworkLine = null;
+            blockSameLineDetected = false;
+            continue;
+          }
         } else if (
-          marker[0] === activeFenceChar &&
-          marker.length >= activeFenceLen
+          markerChar === activeFenceChar &&
+          marker.length >= activeFenceLen &&
+          restAfterMarker.trim().length === 0
         ) {
           flushMarkdownBlockExfil();
           inCodeFence = false;
           activeFenceChar = "";
           activeFenceLen = 0;
+          continue;
         }
-        continue;
       }
 
       const hasSecret = SECRET_ENV_PATTERN.test(line);

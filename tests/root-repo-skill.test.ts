@@ -184,4 +184,36 @@ describe("H7: root-level git repository skills", () => {
     );
     expect(lockAfter?.skills["repo"]).toBeDefined();
   });
+
+  it("lints updated root-level git repo skills against their resolved skill name (not 'repo')", async () => {
+    const projectDir = await createTempDir("sg-h7-update-lint-");
+    stageMock.mockImplementationOnce(async (parsed: ParsedSource) =>
+      createSimulatedGitClone(
+        parsed,
+        "---\nname: frontmatter-skill\ndescription: Root skill v1 with valid frontmatter name.\n---\n\n# V1\n"
+      )
+    );
+
+    await addSkills("acme/some-repo-name", {
+      cwd: projectDir,
+      lock: true,
+      silent: true,
+    });
+
+    stageMock.mockImplementationOnce(async (parsed: ParsedSource) =>
+      createSimulatedGitClone(
+        parsed,
+        "---\nname: frontmatter-skill\ndescription: Root skill v2 with valid frontmatter name.\n---\n\n# V2\n"
+      )
+    );
+
+    const summary = await updateSkills("frontmatter-skill", {
+      cwd: projectDir,
+      silent: true,
+    });
+
+    expect(summary.counts.updated).toBe(1);
+    expect(summary.results[0]?.lint?.status).toBe("pass");
+    expect(summary.results[0]?.budget?.folderName).toBe("frontmatter-skill");
+  });
 });

@@ -291,7 +291,10 @@ export async function validateNoEscapingSymlinks(
   skillDir: string
 ): Promise<void> {
   const absRoot = path.resolve(skillDir);
-  const realRoot = await realpath(absRoot).catch(() => absRoot);
+  const realRoot = (await realpath(absRoot).catch(() => absRoot)).replace(
+    /^\\\\\?\\/,
+    ""
+  );
 
   async function walk(currentDir: string): Promise<void> {
     const entries = await readdir(currentDir, { withFileTypes: true });
@@ -306,7 +309,10 @@ export async function validateNoEscapingSymlinks(
         const rawTarget = (await readlink(entryPath)).replace(/^\\\\\?\\/, "");
         const resolvedTarget = path.resolve(path.dirname(entryPath), rawTarget);
 
-        if (!isPathInsideRoot(absRoot, resolvedTarget)) {
+        if (
+          !isPathInsideRoot(absRoot, resolvedTarget) &&
+          !isPathInsideRoot(realRoot, resolvedTarget)
+        ) {
           const relEntry = path.relative(absRoot, entryPath).replace(/\\/g, "/");
           throw new Error(
             `Security violation: symlink "${relEntry}" inside skill "${path.basename(absRoot)}" points outside the skill directory.`
@@ -316,7 +322,7 @@ export async function validateNoEscapingSymlinks(
         // Also check realpath if the target exists, to catch chained symlinks escaping
         let realTarget: string;
         try {
-          realTarget = await realpath(entryPath);
+          realTarget = (await realpath(entryPath)).replace(/^\\\\\?\\/, "");
         } catch {
           // Dangling symlink pointing within the directory is still unsafe
           const relEntry = path.relative(absRoot, entryPath).replace(/\\/g, "/");

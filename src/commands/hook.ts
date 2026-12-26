@@ -191,7 +191,7 @@ export function buildManagedHookBlock(options: {
     "# Managed by skillguard — remove with: skillguard hook uninstall",
     "skillguard_pre_commit() {",
     `  _sg_dir='${escapedDir}'`,
-    "  _sg_staged=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)",
+    "  _sg_staged=$(git diff --cached --name-only --diff-filter=ACMRD 2>/dev/null || true)",
     '  [ -z "$_sg_staged" ] && return 0',
     "",
     "  _sg_indexed_skills=$(git ls-files --cached -- '*/SKILL.md' 'SKILL.md' 2>/dev/null || true)",
@@ -243,7 +243,8 @@ export function buildManagedHookBlock(options: {
     "    return 0",
     "  fi",
     "",
-    '  _sg_tmp=$(mktemp -d "${TMPDIR:-/tmp}/skillguard-hook-XXXXXX") || return 1',
+    '  _sg_tmpdir=${TMPDIR:-/tmp}',
+    '  _sg_tmp=$(mktemp -d "${_sg_tmpdir%/}/skillguard-hook-XXXXXX") || return 1',
     "  _sg_status=0",
     '  echo "[skillguard] Auditing staged skill changes..."',
     "",
@@ -290,7 +291,10 @@ function findManagedBlockRange(
 }
 
 function removeManagedBlock(content: string): string | null {
-  const normalized = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const normalized = content
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
   const range = findManagedBlockRange(normalized);
   if (!range) {
     return null;
@@ -313,6 +317,7 @@ function removeManagedBlock(content: string): string | null {
 
 function isEffectivelyEmptyHook(content: string): boolean {
   const lines = content
+    .replace(/^\uFEFF/, "")
     .replace(/\r\n/g, "\n")
     .split("\n")
     .map((line) => line.trim())
@@ -454,6 +459,7 @@ export async function installHook(
     action = "installed";
   } else {
     const normalized = existingContent
+      .replace(/^\uFEFF/, "")
       .replace(/\r\n/g, "\n")
       .replace(/\r/g, "\n");
     const range = findManagedBlockRange(normalized);

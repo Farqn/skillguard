@@ -356,8 +356,12 @@ export async function updateSkills(
         flagInlineIgnoreDirectives: true,
       });
       const parsedSkill = await parseSkillFile(match.skillFile);
-      const lint = await lintSkill(parsedSkill, staged.tempRoot);
-      const budget = estimateSkillBudget(parsedSkill);
+      const effectiveParsed =
+        parsedSkill.folderName === match.name
+          ? parsedSkill
+          : { ...parsedSkill, folderName: match.name };
+      const lint = await lintSkill(effectiveParsed, staged.tempRoot);
+      const budget = estimateSkillBudget(effectiveParsed);
 
       const blockedByScan = scan.findings.some(
         (f) => SEVERITY_RANK[f.severity] >= thresholdRank

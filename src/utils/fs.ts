@@ -447,7 +447,7 @@ async function recordManagedCopy(
   await writeSyncManifest(parentDir, manifest);
 }
 
-async function clearManagedCopyRecord(destDir: string): Promise<void> {
+export async function clearManagedCopyRecord(destDir: string): Promise<void> {
   const parentDir = path.dirname(destDir);
   const skillName = path.basename(destDir);
   const manifest = await readSyncManifest(parentDir);
