@@ -1,0 +1,60 @@
+{
+  "name": "skillguard",
+  "version": "0.1.0",
+  "description": "Manage, sync, lint, and audit AI coding agent skills (SKILL.md) across Antigravity, Claude Code, Cursor, Codex, Windsurf, and GitHub Copilot.",
+  "type": "module",
+  "bin": {
+    "skillguard": "./dist/cli.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Farqn/skillguard.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Farqn/skillguard/issues"
+  },
+  "homepage": "https://github.com/Farqn/skillguard#readme",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "keywords": [
+    "skillguard",
+    "agent-skills",
+    "skill-md",
+    "ai-agents",
+    "coding-agents",
+    "antigravity",
+    "claude-code",
+    "cursor",
+    "codex",
+    "windsurf",
+    "github-copilot",
+    "cli"
+  ],
+  "author": "skillguard contributors",
+  "license": "MIT",
+  "dependencies": {
+    "commander": "^13.1.0",
+    "picocolors": "^1.1.1",
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}
