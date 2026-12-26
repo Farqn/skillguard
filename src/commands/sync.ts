@@ -3,8 +3,8 @@ import pc from "picocolors";
 import { discoverSkills } from "../parser.js";
 import {
   ALL_AGENT_IDS,
-  isValidAgentId,
   loadConfig,
+  normalizeAgentId,
   resolveTargetDirectories,
   type AgentId,
   type TargetDirectory,
@@ -64,14 +64,24 @@ export function parseAgentList(rawAgents: string[]): AgentId[] {
     .map((item) => item.trim().toLowerCase())
     .filter((item) => item.length > 0);
 
-  const invalid = tokens.filter((item) => !isValidAgentId(item));
+  const normalized: AgentId[] = [];
+  const invalid: string[] = [];
+  for (const token of tokens) {
+    const id = normalizeAgentId(token);
+    if (id) {
+      normalized.push(id);
+    } else {
+      invalid.push(token);
+    }
+  }
+
   if (invalid.length > 0) {
     throw new Error(
       `Unknown agent(s): ${invalid.join(", ")}. Supported agents: ${ALL_AGENT_IDS.join(", ")}.`
     );
   }
 
-  return Array.from(new Set(tokens)) as AgentId[];
+  return Array.from(new Set(normalized));
 }
 
 export async function syncSkills(

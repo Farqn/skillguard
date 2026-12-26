@@ -73,7 +73,8 @@ export async function resolveSymlinkTarget(
 ): Promise<string | null> {
   try {
     const rawTarget = await readlink(linkPath);
-    return path.resolve(path.dirname(linkPath), rawTarget);
+    const cleaned = rawTarget.replace(/^\\\\\?\\/, "");
+    return path.resolve(path.dirname(linkPath), cleaned);
   } catch {
     return null;
   }

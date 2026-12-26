@@ -1,9 +1,9 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { initSkill } from "../src/commands/init.js";
-import { CONFIG_SCHEMA_URL } from "../src/registry.js";
+import { CONFIG_FILENAME, CONFIG_SCHEMA_URL, loadConfig } from "../src/registry.js";
 
 const tempDirs: string[] = [];
 
@@ -138,5 +138,14 @@ describe("skillguard.json JSON Schema", () => {
     expect(parsed.$schema).toBe(CONFIG_SCHEMA_URL);
     expect(parsed.sourceDir).toBe(".skills");
     expect(Array.isArray(parsed.agents)).toBe(true);
+  });
+
+  it("rejects non-object JSON values in skillguard.json cleanly", async () => {
+    const cwd = await createTempDir();
+
+    for (const invalidJson of ["null", "[]", '"string"', "42"]) {
+      await writeFile(path.join(cwd, CONFIG_FILENAME), invalidJson, "utf8");
+      await expect(loadConfig(cwd)).rejects.toThrow(/Expected a JSON object/i);
+    }
   });
 });

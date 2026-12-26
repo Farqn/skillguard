@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { initSkill } from "../src/commands/init.js";
 import { lintDirectory } from "../src/commands/lint.js";
-import { syncSkills } from "../src/commands/sync.js";
+import { parseAgentList, syncSkills } from "../src/commands/sync.js";
 import { resolveTargetDirectories } from "../src/registry.js";
 import { pathExists } from "../src/utils/fs.js";
 
@@ -139,5 +139,12 @@ describe("initSkill & syncSkills", () => {
     await expect(
       syncSkills({ cwd, agents: ["unknown-agent"], silent: true })
     ).rejects.toThrow(/Unknown agent/i);
+  });
+
+  it("normalizes the claude-code alias in CLI --agents lists", () => {
+    expect(parseAgentList(["claude-code,cursor,claude"])).toEqual([
+      "claude",
+      "cursor",
+    ]);
   });
 });

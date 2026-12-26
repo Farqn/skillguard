@@ -85,8 +85,8 @@ runs:
         if [ -n "$SARIF_FILE" ]; then
           node "$ACTION_PATH/dist/cli.js" scan "$TARGET_DIR" --fail-on "$FAIL_ON" --format sarif --output "$SARIF_FILE"
           SCAN_EXIT=$?
-          if [ -f "$SARIF_FILE" ]; then
-            echo "sarif-file=$SARIF_FILE" >> "$GITHUB_OUTPUT"
+          if [ -f "$SARIF_FILE" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
+            printf 'sarif-file=%s\n' "$SARIF_FILE" >> "$GITHUB_OUTPUT"
           fi
         else
           node "$ACTION_PATH/dist/cli.js" scan "$TARGET_DIR" --fail-on "$FAIL_ON"

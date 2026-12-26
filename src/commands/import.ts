@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cp, readdir, readFile, readlink, stat } from "node:fs/promises";
+import { cp, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import pc from "picocolors";
 import { SKILL_FILENAME } from "../parser.js";
@@ -14,6 +14,7 @@ import {
   normalizePathForCompare,
   pathExists,
   removeEntry,
+  resolveSymlinkTarget,
 } from "../utils/fs.js";
 import { ICONS } from "../utils/icons.js";
 import { syncSkills } from "./sync.js";
@@ -74,15 +75,6 @@ function padRight(value: string, width: number): string {
   return value + " ".repeat(pad);
 }
 
-async function resolveSymlinkTarget(linkPath: string): Promise<string | null> {
-  try {
-    const rawTarget = await readlink(linkPath);
-    return path.resolve(path.dirname(linkPath), rawTarget);
-  } catch {
-    return null;
-  }
-}
-
 function isInsideDir(rootDir: string, candidatePath: string): boolean {
   const normRoot = normalizePathForCompare(rootDir);
   const normCandidate = normalizePathForCompare(candidatePath);
@@ -100,7 +92,13 @@ async function collectRelativeFiles(
 
   const files: string[] = [];
   for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules") {
+    const lower = entry.name.toLowerCase();
+    if (
+      entry.name === ".git" ||
+      entry.name === "node_modules" ||
+      lower === ".ds_store" ||
+      lower === "thumbs.db"
+    ) {
       continue;
     }
     const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;

@@ -97,7 +97,7 @@ export async function initSkill(
 
   if ((await pathExists(skillFile)) && !options.force) {
     throw new Error(
-      `Skill "${skillName}" already exists at ${path.relative(cwd, skillFile)}. Pass --force to overwrite.`
+      `Skill "${skillName}" already exists at ${path.relative(cwd, skillFile).replace(/\\/g, "/")}. Pass --force to overwrite.`
     );
   }
 

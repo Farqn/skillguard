@@ -90,6 +90,7 @@ export async function runDoctor(
   const checks: DoctorCheckItem[] = [];
 
   // 1. Config check
+  let configValid = true;
   let config: SkillGuardConfig = {
     ...DEFAULT_CONFIG,
     agents: [...DEFAULT_CONFIG.agents],
@@ -126,6 +127,7 @@ export async function runDoctor(
       });
     }
   } catch (err) {
+    configValid = false;
     const message = err instanceof Error ? err.message : String(err);
     checks.push({
       id: "config",
@@ -393,6 +395,7 @@ export async function runDoctor(
       }
     }
   } catch (err) {
+    configValid = false;
     const message = err instanceof Error ? err.message : String(err);
     checks.push({
       id: "lockfile",
@@ -408,7 +411,15 @@ export async function runDoctor(
   }
 
   // 6. Agent Sync Status check
-  if (discovered.length === 0) {
+  if (!configValid) {
+    checks.push({
+      id: "sync",
+      label: "Agent Sync Status",
+      status: "info",
+      summary: `Skipped (${CONFIG_FILENAME} could not be loaded)`,
+      details: { totalTargets: 0, syncedTargets: 0 },
+    });
+  } else if (discovered.length === 0) {
     checks.push({
       id: "sync",
       label: "Agent Sync Status",

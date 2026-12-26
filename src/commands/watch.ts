@@ -263,6 +263,11 @@ export async function startWatch(
         if (!closed) {
           await runCycle(trigger);
         }
+      } catch (err) {
+        if (!silent && !closed) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`${ICONS.error} ${pc.red("watch cycle error:")} ${msg}`);
+        }
       } finally {
         activeCycle = null;
         if (pendingRerun && !closed) {
@@ -418,15 +423,18 @@ export async function watchSkills(
       process.off("SIGINT", shutdown);
       process.off("SIGTERM", shutdown);
 
-      void handle.close().finally(() => {
-        if (!options.silent) {
-          console.log();
-          console.log(
-            `${ICONS.note} Stopped watching ${pc.cyan(handle.dir)}.`
-          );
-        }
-        resolve();
-      });
+      void handle
+        .close()
+        .catch(() => {})
+        .finally(() => {
+          if (!options.silent) {
+            console.log();
+            console.log(
+              `${ICONS.note} Stopped watching ${pc.cyan(handle.dir)}.`
+            );
+          }
+          resolve();
+        });
     };
 
     process.on("SIGINT", shutdown);

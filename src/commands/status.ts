@@ -1,4 +1,4 @@
-import { readdir, readFile, readlink, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import pc from "picocolors";
 import { discoverSkills, type DiscoveredSkill } from "../parser.js";
@@ -9,7 +9,11 @@ import {
   normalizeRelativeDir,
   type AgentId,
 } from "../registry.js";
-import { lstatSafe, normalizePathForCompare } from "../utils/fs.js";
+import {
+  lstatSafe,
+  normalizePathForCompare,
+  resolveSymlinkTarget,
+} from "../utils/fs.js";
 import { ICONS } from "../utils/icons.js";
 import { parseAgentList } from "./sync.js";
 
@@ -68,15 +72,6 @@ function padLeft(value: string, width: number): string {
   return " ".repeat(pad) + value;
 }
 
-async function resolveSymlinkTarget(linkPath: string): Promise<string | null> {
-  try {
-    const rawTarget = await readlink(linkPath);
-    return path.resolve(path.dirname(linkPath), rawTarget);
-  } catch {
-    return null;
-  }
-}
-
 async function targetExistsFollowingLinks(targetPath: string): Promise<boolean> {
   try {
     await stat(targetPath);
@@ -96,7 +91,13 @@ async function collectRelativeFiles(
 
   const files: string[] = [];
   for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules") {
+    const lower = entry.name.toLowerCase();
+    if (
+      entry.name === ".git" ||
+      entry.name === "node_modules" ||
+      lower === ".ds_store" ||
+      lower === "thumbs.db"
+    ) {
       continue;
     }
     const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;

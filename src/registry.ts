@@ -110,7 +110,7 @@ export function isValidAgentId(value: string): value is AgentId {
 }
 
 export function normalizeRelativeDir(dir: string): string {
-  return dir.replace(/\\/g, "/").replace(/\/+$/, "").replace(/^\.\//, "");
+  return dir.replace(/\\/g, "/").replace(/\/+$/, "").replace(/^(?:\.\/)+/, "");
 }
 
 export function resolveTargetDirectories(
@@ -154,7 +154,7 @@ const AGENT_ALIASES: Record<string, AgentId> = {
   "claude-code": "claude",
 };
 
-function normalizeAgentId(value: string): AgentId | null {
+export function normalizeAgentId(value: string): AgentId | null {
   const lower = value.trim().toLowerCase();
   if (isValidAgentId(lower)) {
     return lower;
@@ -232,7 +232,15 @@ export async function loadConfig(cwd: string): Promise<LoadedConfig> {
 
   try {
     const raw = await readFile(configPath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<SkillGuardConfig> & {
+    const parsedRaw: unknown = JSON.parse(raw);
+    if (
+      !parsedRaw ||
+      typeof parsedRaw !== "object" ||
+      Array.isArray(parsedRaw)
+    ) {
+      throw new Error("Expected a JSON object.");
+    }
+    const parsed = parsedRaw as Partial<SkillGuardConfig> & {
       source?: unknown;
     };
 

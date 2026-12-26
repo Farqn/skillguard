@@ -142,4 +142,25 @@ describe("checkStatus & renderStatusTable", () => {
     expect(parsed.targets).toHaveLength(2);
     expect(parsed.targets[0]?.status).toBe("NOT SYNCED");
   });
+
+  it("ignores OS metadata files (.DS_Store, Thumbs.db) when comparing copied skills", async () => {
+    const cwd = await createTempDir();
+    await initSkill("copy-skill", { cwd, silent: true });
+    await syncSkills({ cwd, agents: ["cursor"], copy: true, silent: true });
+
+    await writeFile(
+      path.join(cwd, ".cursor", "skills", "copy-skill", ".DS_Store"),
+      "junk",
+      "utf8"
+    );
+    await writeFile(
+      path.join(cwd, ".cursor", "skills", "copy-skill", "Thumbs.db"),
+      "junk",
+      "utf8"
+    );
+
+    const status = await checkStatus({ cwd, agents: ["cursor"], silent: true });
+    expect(status.overallStatus).toBe("SYNCED");
+    expect(status.targets[0]?.status).toBe("SYNCED");
+  });
 });

@@ -175,4 +175,18 @@ describe("skillguard doctor", () => {
         parsed.counts.info
     ).toBe(7);
   });
+
+  it("reports config failure cleanly without crashing when skillguard.json is malformed and skills exist", async () => {
+    const cwd = await createTempDir();
+    await initSkill("existing-skill", { cwd, silent: true });
+    await writeFile(path.join(cwd, CONFIG_FILENAME), "{ broken json", "utf8");
+
+    const summary = await runDoctor(undefined, { cwd, silent: true });
+
+    expect(summary.healthy).toBe(false);
+    expect(summary.shouldFail).toBe(true);
+    expect(summary.checks).toHaveLength(7);
+    expect(summary.checks.find((c) => c.id === "config")?.status).toBe("fail");
+    expect(summary.checks.find((c) => c.id === "sync")?.status).toBe("info");
+  });
 });
