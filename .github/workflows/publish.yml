@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 jobs:
@@ -43,7 +43,8 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Auto-bump patch version if already published
+      - name: Compute next npm version
+        id: ver
         run: |
           node -e '
             const fs = require("node:fs");
@@ -54,18 +55,26 @@ jobs:
               published = execSync("npm view @farqn/skillguard version", { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
             } catch {
               console.log("Package not yet published on npm; using " + pkg.version);
-              process.exit(0);
             }
-            const parse = (v) => v.split("-")[0].split(".").map(Number);
-            const [lMaj, lMin, lPat] = parse(pkg.version);
-            const [pMaj, pMin, pPat] = parse(published);
-            const cmp = lMaj - pMaj || lMin - pMin || lPat - pPat;
-            if (cmp <= 0) {
-              pkg.version = `${pMaj}.${pMin}.${pPat + 1}`;
-              fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
-              console.log(`Bumped version from ${published} -> ${pkg.version} (CI only)`);
-            } else {
-              console.log(`Keeping package.json version ${pkg.version} (published: ${published})`);
+            if (published) {
+              const parse = (v) => v.split("-")[0].split(".").map(Number);
+              const [lMaj, lMin, lPat] = parse(pkg.version);
+              const [pMaj, pMin, pPat] = parse(published);
+              const cmp = lMaj - pMaj || lMin - pMin || lPat - pPat;
+              if (cmp <= 0) {
+                pkg.version = `${pMaj}.${pMin}.${pPat + 1}`;
+                fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+                console.log(`Bumped version from ${published} -> ${pkg.version} (CI only)`);
+              } else {
+                console.log(`Keeping package.json version ${pkg.version} (published: ${published})`);
+              }
+            }
+            const major = pkg.version.split("-")[0].split(".")[0];
+            if (process.env.GITHUB_OUTPUT) {
+              fs.appendFileSync(
+                process.env.GITHUB_OUTPUT,
+                `version=${pkg.version}\nmajor=${major}\n`
+              );
             }
           '
 
@@ -79,3 +88,17 @@ jobs:
         run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Create GitHub Release & update major tag
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          MAJOR: ${{ steps.ver.outputs.major }}
+        run: |
+          gh release create "v$VERSION" \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
+            --generate-notes \
+            --latest
+          git tag -f "v$MAJOR" "$GITHUB_SHA"
+          git push -f origin "v$MAJOR"
