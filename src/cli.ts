@@ -402,6 +402,10 @@ program
     "Write scan report to a file (e.g. skillguard.sarif)"
   )
   .option("--json", "Output security scan report as JSON (alias for --format json)")
+  .option(
+    "--no-ignore",
+    "Ignore inline skillguard-ignore directives for strict CI audits"
+  )
   .action(
     async (
       dir: string | undefined,
@@ -410,6 +414,7 @@ program
         format?: string;
         output?: string;
         json?: boolean;
+        ignore?: boolean;
       }
     ) => {
       const summary = await scanDirectory(dir, {
@@ -417,6 +422,7 @@ program
         format: opts.format,
         output: opts.output,
         json: opts.json,
+        ignoreInlineDirectives: opts.ignore === false,
       });
       if (summary.shouldFail) {
         process.exitCode = 1;

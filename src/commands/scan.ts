@@ -4,6 +4,8 @@ import pc from "picocolors";
 import { discoverSkills, type DiscoveredSkill } from "../parser.js";
 import { loadConfig, normalizeRelativeDir, type ScanPolicyConfig } from "../registry.js";
 import {
+  BINARY_EXECUTABLE_RULE,
+  BINARY_OPAQUE_RULE,
   classifySkillFileType,
   compileCustomRules,
   parseSeverityThreshold,
@@ -34,6 +36,7 @@ export interface SkillScanResult {
   verdict: ScanVerdict;
   counts: SeverityCounts;
   suppressedCount: number;
+  inlineIgnoreDirectiveCount?: number;
   findings: SecurityFinding[];
 }
 
@@ -45,6 +48,8 @@ export interface ScanSummary {
   failOn: SecuritySeverity;
   shouldFail: boolean;
   suppressedCount: number;
+  inlineIgnoreDirectiveCount?: number;
+  ignoreInlineDirectives?: boolean;
   counts: SeverityCounts;
   results: SkillScanResult[];
 }
@@ -52,6 +57,8 @@ export interface ScanSummary {
 export interface ScanSkillOptions {
   cwd?: string;
   policy?: ScanPolicyConfig;
+  ignoreInlineDirectives?: boolean;
+  flagInlineIgnoreDirectives?: boolean;
 }
 
 export interface ScanOptions {
@@ -60,6 +67,8 @@ export interface ScanOptions {
   output?: string;
   json?: boolean;
   failOn?: string;
+  ignoreInlineDirectives?: boolean;
+  flagInlineIgnoreDirectives?: boolean;
   silent?: boolean;
 }
 
@@ -87,33 +96,40 @@ export function parseScanFormat(
   return jsonFlag ? "json" : "text";
 }
 
-const BINARY_EXTENSIONS = new Set([
+const ALLOWED_MEDIA_EXTENSIONS = new Set([
   ".png",
   ".jpg",
   ".jpeg",
   ".gif",
   ".webp",
   ".ico",
-  ".bmp",
-  ".pdf",
-  ".zip",
-  ".tar",
-  ".gz",
-  ".tgz",
-  ".7z",
-  ".wasm",
-  ".exe",
-  ".dll",
-  ".so",
-  ".dylib",
-  ".bin",
-  ".mp3",
-  ".mp4",
   ".woff",
   ".woff2",
   ".ttf",
   ".otf",
+  ".mp3",
+  ".mp4",
 ]);
+
+const EXECUTABLE_BINARY_EXTENSIONS = new Set([
+  ".exe",
+  ".dll",
+  ".so",
+  ".dylib",
+  ".wasm",
+  ".jar",
+  ".pyc",
+  ".pyo",
+  ".class",
+  ".msi",
+  ".app",
+  ".dmg",
+  ".deb",
+  ".rpm",
+  ".apk",
+]);
+
+const OPAQUE_BINARY_EXTENSIONS = new Set([".bin"]);
 
 function createEmptyCounts(): SeverityCounts {
   return {
@@ -142,6 +158,166 @@ function isLikelyBinaryBuffer(buf: Buffer): boolean {
     }
   }
   return false;
+}
+
+function detectExecutableMagic(buf: Buffer): string | null {
+  if (buf.length >= 4) {
+    const b0 = buf[0]!;
+    const b1 = buf[1]!;
+    const b2 = buf[2]!;
+    const b3 = buf[3]!;
+
+    // ELF: 7F 45 4C 46
+    if (b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46) {
+      return "ELF executable/library";
+    }
+    // WebAssembly: 00 61 73 6D
+    if (b0 === 0x00 && b1 === 0x61 && b2 === 0x73 && b3 === 0x6d) {
+      return "WebAssembly binary";
+    }
+    // Mach-O 32/64-bit (big & little endian)
+    if (
+      (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) ||
+      ((b0 === 0xce || b0 === 0xcf) && b1 === 0xfa && b2 === 0xed && b3 === 0xfe)
+    ) {
+      return "Mach-O binary";
+    }
+    // Mach-O Universal / Java .class bytecode
+    if (
+      (b0 === 0xca && b1 === 0xfe && b2 === 0xba && b3 === 0xbe) ||
+      (b0 === 0xbe && b1 === 0xba && b2 === 0xfe && b3 === 0xca)
+    ) {
+      return "Mach-O universal binary / Java bytecode";
+    }
+  }
+
+  // PE/MZ Windows executable/DLL (guard against plain text starting with ASCII "MZ")
+  if (buf.length >= 2 && buf[0] === 0x4d && buf[1] === 0x5a) {
+    const hasBinaryThirdByte =
+      buf.length >= 3 &&
+      (buf[2]! === 0x90 ||
+        buf[2]! < 0x09 ||
+        (buf[2]! > 0x0d && buf[2]! < 0x20));
+    if (isLikelyBinaryBuffer(buf) || hasBinaryThirdByte) {
+      return "PE/MZ Windows executable";
+    }
+  }
+
+  return null;
+}
+
+function detectOpaqueBinaryMagic(buf: Buffer): string | null {
+  if (buf.length >= 4) {
+    const b0 = buf[0]!;
+    const b1 = buf[1]!;
+    const b2 = buf[2]!;
+    const b3 = buf[3]!;
+
+    // ZIP archive (PK\x03\x04 / PK\x05\x06 / PK\x07\x08)
+    if (
+      b0 === 0x50 &&
+      b1 === 0x4b &&
+      ((b2 === 0x03 && b3 === 0x04) ||
+        (b2 === 0x05 && b3 === 0x06) ||
+        (b2 === 0x07 && b3 === 0x08))
+    ) {
+      return "ZIP archive";
+    }
+    // PDF header (%PDF-)
+    if (
+      buf.length >= 5 &&
+      b0 === 0x25 &&
+      b1 === 0x50 &&
+      b2 === 0x44 &&
+      b3 === 0x46 &&
+      buf[4] === 0x2d
+    ) {
+      return "PDF binary";
+    }
+    // 7-Zip
+    if (
+      buf.length >= 6 &&
+      b0 === 0x37 &&
+      b1 === 0x7a &&
+      b2 === 0xbc &&
+      b3 === 0xaf &&
+      buf[4] === 0x27 &&
+      buf[5] === 0x1c
+    ) {
+      return "7z archive";
+    }
+    // XZ archive
+    if (
+      buf.length >= 6 &&
+      b0 === 0xfd &&
+      b1 === 0x37 &&
+      b2 === 0x7a &&
+      b3 === 0x58 &&
+      buf[4] === 0x5a &&
+      buf[5] === 0x00
+    ) {
+      return "XZ archive";
+    }
+  }
+
+  // GZIP
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    return "GZIP archive";
+  }
+
+  return null;
+}
+
+type BinaryInspectionResult =
+  | { kind: "text" }
+  | { kind: "allowed-media" }
+  | { kind: "executable"; reason: string }
+  | { kind: "opaque"; reason: string };
+
+function inspectBinaryFile(
+  filePath: string,
+  buf: Buffer
+): BinaryInspectionResult {
+  const basename = path.basename(filePath);
+  const ext = path.extname(basename).toLowerCase();
+
+  // Always check executable magic bytes first (even if disguised with a media extension)
+  const execMagic = detectExecutableMagic(buf);
+  if (execMagic) {
+    return { kind: "executable", reason: execMagic };
+  }
+
+  if (ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+    return { kind: "allowed-media" };
+  }
+
+  if (
+    EXECUTABLE_BINARY_EXTENSIONS.has(ext) ||
+    /\.so(?:\.\d+)+$/i.test(basename)
+  ) {
+    return {
+      kind: "executable",
+      reason: `executable/library file extension (${ext || ".so"})`,
+    };
+  }
+
+  if (OPAQUE_BINARY_EXTENSIONS.has(ext)) {
+    return {
+      kind: "opaque",
+      reason: `opaque binary extension (${ext})`,
+    };
+  }
+
+  const opaqueMagic = detectOpaqueBinaryMagic(buf);
+  if (opaqueMagic) {
+    return { kind: "opaque", reason: opaqueMagic };
+  }
+
+  if (isLikelyBinaryBuffer(buf)) {
+    return { kind: "opaque", reason: "NUL bytes detected" };
+  }
+
+  return { kind: "text" };
 }
 
 async function collectFilesRecursive(dirPath: string): Promise<string[]> {
@@ -177,10 +353,7 @@ async function collectFilesRecursive(dirPath: string): Promise<string[]> {
       const nested = await collectFilesRecursive(fullPath);
       files.push(...nested);
     } else if (entry.isFile()) {
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!BINARY_EXTENSIONS.has(ext)) {
-        files.push(fullPath);
-      }
+      files.push(fullPath);
     }
   }
 
@@ -232,7 +405,18 @@ export async function scanSkill(
       : (cwdOrOptions.cwd ?? process.cwd());
   const policy =
     typeof cwdOrOptions === "string" ? undefined : cwdOrOptions.policy;
+  const ignoreInlineDirectives =
+    typeof cwdOrOptions === "string"
+      ? false
+      : Boolean(cwdOrOptions.ignoreInlineDirectives);
+  const flagInlineIgnoreDirectives =
+    typeof cwdOrOptions === "string"
+      ? false
+      : Boolean(cwdOrOptions.flagInlineIgnoreDirectives);
   const ignoreRules = policy?.ignoreRules ?? [];
+  const ignoreRulesSet = new Set(
+    ignoreRules.map((r) => r.trim().toUpperCase()).filter((r) => r.length > 0)
+  );
   const ignorePaths = policy?.ignorePaths ?? [];
   const compiledCustomRules = policy?.customRules
     ? compileCustomRules(policy.customRules)
@@ -243,6 +427,7 @@ export async function scanSkill(
   const counts = createEmptyCounts();
   let filesScanned = 0;
   let suppressedCount = 0;
+  let inlineIgnoreDirectiveCount = 0;
 
   for (const filePath of files) {
     let buf: Buffer;
@@ -252,33 +437,73 @@ export async function scanSkill(
       continue;
     }
 
-    if (isLikelyBinaryBuffer(buf)) {
-      continue;
-    }
-
-    filesScanned++;
-    const content = buf.toString("utf8");
     const relativeFile = path.relative(cwd, filePath).replace(/\\/g, "/");
     const relInsideSkill = path
       .relative(skill.skillDir, filePath)
       .replace(/\\/g, "/");
     const skillRelativeFile = `${skill.name}/${relInsideSkill}`;
-    const fileType = classifySkillFileType(relInsideSkill);
     const suppressAll = isPathIgnored(
       relativeFile,
       skillRelativeFile,
       ignorePaths
     );
 
-    const { findings: fileFindings, suppressedCount: fileSuppressed } =
-      scanFileContentWithMeta(content, relativeFile, {
-        ignoreRules,
-        suppressAll,
-        customRules: compiledCustomRules,
-        fileType,
-      });
+    const binaryCheck = inspectBinaryFile(filePath, buf);
+    if (binaryCheck.kind === "allowed-media") {
+      continue;
+    }
+
+    if (binaryCheck.kind === "executable" || binaryCheck.kind === "opaque") {
+      filesScanned++;
+      const ruleInfo =
+        binaryCheck.kind === "executable"
+          ? BINARY_EXECUTABLE_RULE
+          : BINARY_OPAQUE_RULE;
+      const isSuppressed =
+        suppressAll ||
+        ignoreRulesSet.has(ruleInfo.id.toUpperCase()) ||
+        ignoreRulesSet.has("*");
+      if (isSuppressed) {
+        suppressedCount++;
+      } else {
+        const sizeLabel = `${buf.length} byte${buf.length === 1 ? "" : "s"}`;
+        const finding: SecurityFinding = {
+          ruleId: ruleInfo.id,
+          category: ruleInfo.category,
+          severity: ruleInfo.severity,
+          message:
+            binaryCheck.kind === "executable"
+              ? `Executable or compiled binary detected (${binaryCheck.reason}); opaque binaries cannot be statically audited.`
+              : `Unexpected opaque binary file detected (${binaryCheck.reason}); opaque binaries cannot be statically audited.`,
+          file: relativeFile,
+          line: 1,
+          snippet: `${path.basename(filePath)} (${binaryCheck.reason}, ${sizeLabel})`,
+        };
+        findings.push(finding);
+        counts[finding.severity]++;
+      }
+      continue;
+    }
+
+    filesScanned++;
+    const content = buf.toString("utf8");
+    const fileType = classifySkillFileType(relInsideSkill);
+
+    const {
+      findings: fileFindings,
+      suppressedCount: fileSuppressed,
+      inlineIgnoreDirectiveCount: fileInlineDirectives,
+    } = scanFileContentWithMeta(content, relativeFile, {
+      ignoreRules,
+      suppressAll,
+      ignoreInlineDirectives,
+      flagInlineIgnoreDirectives,
+      customRules: compiledCustomRules,
+      fileType,
+    });
 
     suppressedCount += fileSuppressed;
+    inlineIgnoreDirectiveCount += fileInlineDirectives;
     for (const finding of fileFindings) {
       findings.push(finding);
       counts[finding.severity]++;
@@ -304,6 +529,7 @@ export async function scanSkill(
     verdict: classifyVerdict(counts),
     counts,
     suppressedCount,
+    inlineIgnoreDirectiveCount,
     findings,
   };
 }
@@ -329,16 +555,28 @@ export async function scanDirectory(
     );
   }
 
+  const ignoreInlineDirectives = Boolean(options.ignoreInlineDirectives);
+  const flagInlineIgnoreDirectives = Boolean(
+    options.flagInlineIgnoreDirectives
+  );
+
   const results: SkillScanResult[] = [];
   const totals = createEmptyCounts();
   let totalFilesScanned = 0;
   let totalSuppressed = 0;
+  let totalInlineDirectives = 0;
 
   for (const item of discovered) {
-    const result = await scanSkill(item, { cwd, policy: config.scan });
+    const result = await scanSkill(item, {
+      cwd,
+      policy: config.scan,
+      ignoreInlineDirectives,
+      flagInlineIgnoreDirectives,
+    });
     results.push(result);
     totalFilesScanned += result.filesScanned;
     totalSuppressed += result.suppressedCount;
+    totalInlineDirectives += result.inlineIgnoreDirectiveCount ?? 0;
     totals.CRITICAL += result.counts.CRITICAL;
     totals.HIGH += result.counts.HIGH;
     totals.MEDIUM += result.counts.MEDIUM;
@@ -358,6 +596,8 @@ export async function scanDirectory(
     failOn,
     shouldFail,
     suppressedCount: totalSuppressed,
+    inlineIgnoreDirectiveCount: totalInlineDirectives,
+    ...(ignoreInlineDirectives ? { ignoreInlineDirectives: true } : {}),
     counts: totals,
     results,
   };
@@ -465,6 +705,20 @@ export function formatMarkdownScanReport(summary: ScanSummary): string {
       `_${summary.suppressedCount} finding${summary.suppressedCount === 1 ? "" : "s"} suppressed via ignore rules._`
     );
   }
+  const inlineCount = summary.inlineIgnoreDirectiveCount ?? 0;
+  if (inlineCount > 0) {
+    if (summary.ignoreInlineDirectives) {
+      lines.push(
+        "",
+        `_${inlineCount} inline \`skillguard-ignore\` directive${inlineCount === 1 ? "" : "s"} detected and ignored (\`--no-ignore\`)._`
+      );
+    } else if (summary.suppressedCount === 0) {
+      lines.push(
+        "",
+        `_${inlineCount} inline \`skillguard-ignore\` directive${inlineCount === 1 ? "" : "s"} detected (0 findings suppressed)._`
+      );
+    }
+  }
 
   if (totalFindings === 0) {
     lines.push(
@@ -539,6 +793,18 @@ function formatPlainScanSummary(summary: ScanSummary): string {
     lines.push(
       `${summary.suppressedCount} finding${summary.suppressedCount === 1 ? "" : "s"} suppressed via ignore rules`
     );
+  }
+  const inlineCount = summary.inlineIgnoreDirectiveCount ?? 0;
+  if (inlineCount > 0) {
+    if (summary.ignoreInlineDirectives) {
+      lines.push(
+        `${inlineCount} inline skillguard-ignore directive${inlineCount === 1 ? "" : "s"} detected and ignored (--no-ignore)`
+      );
+    } else if (summary.suppressedCount === 0) {
+      lines.push(
+        `${inlineCount} inline skillguard-ignore directive${inlineCount === 1 ? "" : "s"} detected (0 findings suppressed)`
+      );
+    }
   }
   return lines.join("\n");
 }
@@ -629,6 +895,18 @@ function printScanSummary(summary: ScanSummary): void {
     console.log(
       `${ICONS.note} ${pc.dim(`${summary.suppressedCount} finding${summary.suppressedCount === 1 ? "" : "s"} suppressed via ignore rules`)}`
     );
+  }
+  const inlineCount = summary.inlineIgnoreDirectiveCount ?? 0;
+  if (inlineCount > 0) {
+    if (summary.ignoreInlineDirectives) {
+      console.log(
+        `${ICONS.warning} ${pc.yellow(`${inlineCount} inline skillguard-ignore directive${inlineCount === 1 ? "" : "s"} detected and ignored (--no-ignore)`)}`
+      );
+    } else if (summary.suppressedCount === 0) {
+      console.log(
+        `${ICONS.note} ${pc.dim(`${inlineCount} inline skillguard-ignore directive${inlineCount === 1 ? "" : "s"} detected (0 findings suppressed)`)}`
+      );
+    }
   }
   console.log();
 }

@@ -191,6 +191,8 @@ export async function addSkills(
       const scan = await scanSkill(candidate, {
         cwd: staged.tempRoot,
         policy: config.scan,
+        ignoreInlineDirectives: true,
+        flagInlineIgnoreDirectives: true,
       });
       const parsedSkill = await parseSkillFile(candidate.skillFile);
       const lint = await lintSkill(parsedSkill, staged.tempRoot);
@@ -431,6 +433,25 @@ function printAddSummary(summary: AddSummary): void {
   }
 
   console.log();
+
+  const totalSuppressed = summary.audits.reduce(
+    (sum, audit) => sum + audit.scan.suppressedCount,
+    0
+  );
+  const totalInlineDirectives = summary.audits.reduce(
+    (sum, audit) => sum + (audit.scan.inlineIgnoreDirectiveCount ?? 0),
+    0
+  );
+  if (totalSuppressed > 0) {
+    console.log(
+      `${ICONS.note} ${pc.dim(`${totalSuppressed} finding${totalSuppressed === 1 ? "" : "s"} suppressed via ignore rules`)}`
+    );
+  }
+  if (totalInlineDirectives > 0) {
+    console.log(
+      `${ICONS.warning} ${pc.yellow(`${totalInlineDirectives} inline skillguard-ignore directive${totalInlineDirectives === 1 ? "" : "s"} detected in staged source and ignored`)}`
+    );
+  }
 
   if (summary.blocked) {
     console.log(

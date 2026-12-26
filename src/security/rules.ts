@@ -5,6 +5,8 @@ export type SecurityCategory =
   | "credential-exfiltration"
   | "prompt-injection"
   | "hidden-unicode-obfuscation"
+  | "scanner-evasion"
+  | "opaque-binary"
   | "custom-rule";
 
 export type ScanFileType = "skill" | "script" | "reference";
@@ -128,7 +130,7 @@ export const LINE_SECURITY_RULES: readonly LineSecurityRule[] = [
     message:
       "Destructive recursive deletion targeting root, home directory, or wildcard paths.",
     pattern:
-      /\brm\s+(?:(?:--no-preserve-root|-[a-zA-Z]*[rf][a-zA-Z]*)\s+)+(?:\/(?:\*|\s|$|["'])|~(?:\/|\s|$)|\$HOME(?:\b|\/)|\*(?:\s|$))/i,
+      /\brm\s+(?:(?:--no-preserve-root|--recursive|--force|-[a-zA-Z]*[rf][a-zA-Z]*)\s+)+(?:--\s+)?["']?(?:\/\*?(?=["']?(?:[\s;|&]|$))|~(?:\/\*?)?(?=["']?(?:[\s;|&]|$))|\$(?:HOME|\{HOME\})(?:\/\*?)?(?=["']?(?:[\s;|&]|$))|\*(?=["']?(?:[\s;|&]|$)))/i,
   },
   {
     id: "SHELL_REVERSE_SHELL",
@@ -259,6 +261,38 @@ export const CRED_ENV_EXFILTRATION_RULE: SecurityRuleInfo = {
     "Potential secret or environment variable exfiltration combined with an outbound network call.",
 };
 
+export const SHELL_DOWNLOAD_AND_EXECUTE_RULE: SecurityRuleInfo = {
+  id: "SHELL_DOWNLOAD_AND_EXECUTE",
+  category: "dangerous-shell",
+  severity: "CRITICAL",
+  message:
+    "Two-step download-then-execute pattern detected (downloads a remote file and executes it).",
+};
+
+export const INLINE_IGNORE_DIRECTIVE_RULE: SecurityRuleInfo = {
+  id: "SG-SCAN-001",
+  category: "scanner-evasion",
+  severity: "MEDIUM",
+  message:
+    "Untrusted skill contains an inline skillguard-ignore directive attempting to suppress security rules.",
+};
+
+export const BINARY_EXECUTABLE_RULE: SecurityRuleInfo = {
+  id: "BINARY_EXECUTABLE_FILE",
+  category: "opaque-binary",
+  severity: "HIGH",
+  message:
+    "Executable, compiled library, or bytecode binary detected; opaque binaries cannot be statically audited.",
+};
+
+export const BINARY_OPAQUE_RULE: SecurityRuleInfo = {
+  id: "BINARY_OPAQUE_FILE",
+  category: "opaque-binary",
+  severity: "MEDIUM",
+  message:
+    "Unexpected opaque binary file detected; binary blobs cannot be statically audited.",
+};
+
 export const ALL_SECURITY_RULE_INFO: readonly SecurityRuleInfo[] = [
   ...LINE_SECURITY_RULES.map(({ id, category, severity, message }) => ({
     id,
@@ -267,6 +301,10 @@ export const ALL_SECURITY_RULE_INFO: readonly SecurityRuleInfo[] = [
     message,
   })),
   CRED_ENV_EXFILTRATION_RULE,
+  SHELL_DOWNLOAD_AND_EXECUTE_RULE,
+  INLINE_IGNORE_DIRECTIVE_RULE,
+  BINARY_EXECUTABLE_RULE,
+  BINARY_OPAQUE_RULE,
 ];
 
 // Patterns for secret/environment variable access + outbound network exfiltration
@@ -298,6 +336,8 @@ export function formatLineSnippet(line: string): string {
 export interface ScanContentOptions {
   ignoreRules?: ReadonlySet<string> | readonly string[];
   suppressAll?: boolean;
+  ignoreInlineDirectives?: boolean;
+  flagInlineIgnoreDirectives?: boolean;
   customRules?: readonly (CustomSecurityRuleConfig | CompiledCustomRule)[];
   fileType?: ScanFileType;
 }
@@ -305,6 +345,7 @@ export interface ScanContentOptions {
 export interface ScanFileResult {
   findings: SecurityFinding[];
   suppressedCount: number;
+  inlineIgnoreDirectiveCount: number;
 }
 
 const INLINE_IGNORE_PATTERNS: readonly RegExp[] = [
@@ -556,7 +597,8 @@ function isRuleSuppressed(
   lineIndex: number,
   lineIgnores: readonly Set<string>[],
   globalIgnoreRules: ReadonlySet<string>,
-  suppressAll: boolean
+  suppressAll: boolean,
+  ignoreInlineDirectives: boolean
 ): boolean {
   if (suppressAll) {
     return true;
@@ -564,6 +606,9 @@ function isRuleSuppressed(
   const upperId = ruleId.toUpperCase();
   if (globalIgnoreRules.has(upperId) || globalIgnoreRules.has("*")) {
     return true;
+  }
+  if (ignoreInlineDirectives) {
+    return false;
   }
   const sameLine = lineIgnores[lineIndex];
   if (sameLine && (sameLine.has(upperId) || sameLine.has("*"))) {
@@ -576,6 +621,392 @@ function isRuleSuppressed(
     }
   }
   return false;
+}
+
+interface DownloadEvent {
+  kind: "unix" | "powershell";
+  lineNumber: number;
+  target: string | null;
+  basename: string | null;
+  reported: boolean;
+}
+
+const IGNORED_REDIRECT_TARGETS = new Set([
+  "/dev/null",
+  "nul",
+  "$null",
+  "-",
+  "&1",
+  "&2",
+]);
+
+function stripWrappingQuotes(token: string): string {
+  return token.trim().replace(/^[`"'(\[]+/, "").replace(/[`"'),;\]]+$/, "");
+}
+
+function normalizeDownloadTarget(raw: string | undefined): {
+  target: string | null;
+  basename: string | null;
+} {
+  if (!raw) {
+    return { target: null, basename: null };
+  }
+  const cleaned = stripWrappingQuotes(raw);
+  if (!cleaned) {
+    return { target: null, basename: null };
+  }
+  const lower = cleaned.toLowerCase();
+  if (IGNORED_REDIRECT_TARGETS.has(lower)) {
+    return { target: null, basename: null };
+  }
+  const withoutTrailingSlash = cleaned.replace(/[\\/]+$/, "");
+  const parts = withoutTrailingSlash.split(/[\\/]/);
+  const base = parts[parts.length - 1] ?? withoutTrailingSlash;
+  return {
+    target: cleaned,
+    basename: base.length > 0 ? base : null,
+  };
+}
+
+function extractUrlBasename(segment: string): {
+  target: string | null;
+  basename: string | null;
+} {
+  const urlMatch = segment.match(/https?:\/\/[^\s"'`<>|;&]+/i);
+  if (!urlMatch) {
+    return { target: null, basename: null };
+  }
+  const cleanedUrl = urlMatch[0].split(/[?#]/)[0] ?? "";
+  const parts = cleanedUrl.replace(/\/+$/, "").split("/");
+  // Require a path component after host (scheme://host/path -> length >= 4)
+  if (parts.length < 4) {
+    return { target: null, basename: null };
+  }
+  const last = parts[parts.length - 1];
+  if (!last) {
+    return { target: null, basename: null };
+  }
+  return { target: last, basename: last };
+}
+
+function extractDownloadEvent(
+  segment: string,
+  lineNumber: number
+): DownloadEvent | null {
+  const trimmed = segment.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  // PowerShell download: Invoke-WebRequest / iwr / curl / wget with -OutFile
+  if (
+    /\b(?:Invoke-WebRequest|iwr|curl(?:\.exe)?|wget(?:\.exe)?)\b/i.test(
+      trimmed
+    ) &&
+    /(?:^|\s)-OutFile\b/i.test(trimmed)
+  ) {
+    const outMatch = trimmed.match(
+      /(?:^|\s)-OutFile(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s;&|`]+))/i
+    );
+    const rawTarget = outMatch?.[1] ?? outMatch?.[2] ?? outMatch?.[3];
+    const { target, basename } = normalizeDownloadTarget(rawTarget);
+    if (rawTarget && target === null) {
+      return null;
+    }
+    return {
+      kind: "powershell",
+      lineNumber,
+      target,
+      basename,
+      reported: false,
+    };
+  }
+
+  // Unix curl download to file (-o, --output, -O, or stdout redirect >)
+  if (/\bcurl\b/i.test(trimmed)) {
+    const outOpt = trimmed.match(
+      /(?:^|\s)(?:--output(?:=|\s+)|-[a-zA-Z]*o(?:\s+|(?=[./~$"'A-Za-z0-9_])))(?:"([^"]+)"|'([^']+)'|([^\s;&|`]+))/
+    );
+    if (outOpt) {
+      const rawTarget = outOpt[1] ?? outOpt[2] ?? outOpt[3];
+      const { target, basename } = normalizeDownloadTarget(rawTarget);
+      if (target !== null) {
+        return {
+          kind: "unix",
+          lineNumber,
+          target,
+          basename,
+          reported: false,
+        };
+      }
+      return null;
+    }
+
+    const redirectMatch = trimmed.match(
+      /(?<![0-9&])>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|`]+))/
+    );
+    if (redirectMatch) {
+      const rawTarget =
+        redirectMatch[1] ?? redirectMatch[2] ?? redirectMatch[3];
+      const { target, basename } = normalizeDownloadTarget(rawTarget);
+      if (target !== null) {
+        return {
+          kind: "unix",
+          lineNumber,
+          target,
+          basename,
+          reported: false,
+        };
+      }
+      return null;
+    }
+
+    if (/(?:^|\s)(?:--remote-name\b|-[a-zA-Z]*O\b)/.test(trimmed)) {
+      const { target, basename } = extractUrlBasename(trimmed);
+      return {
+        kind: "unix",
+        lineNumber,
+        target,
+        basename,
+        reported: false,
+      };
+    }
+  }
+
+  // Unix wget download to file (-O, --output-document, >, or default URL download)
+  if (/\bwget\b/i.test(trimmed)) {
+    const outOpt = trimmed.match(
+      /(?:^|\s)(?:--output-document(?:=|\s+)|-[a-zA-Z]*O(?:\s+|(?=[./~$"'A-Za-z0-9_-])))(?:"([^"]+)"|'([^']+)'|([^\s;&|`]+))/
+    );
+    if (outOpt) {
+      const rawTarget = outOpt[1] ?? outOpt[2] ?? outOpt[3];
+      const { target, basename } = normalizeDownloadTarget(rawTarget);
+      if (target !== null) {
+        return {
+          kind: "unix",
+          lineNumber,
+          target,
+          basename,
+          reported: false,
+        };
+      }
+      return null;
+    }
+
+    const redirectMatch = trimmed.match(
+      /(?<![0-9&])>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|`]+))/
+    );
+    if (redirectMatch) {
+      const rawTarget =
+        redirectMatch[1] ?? redirectMatch[2] ?? redirectMatch[3];
+      const { target, basename } = normalizeDownloadTarget(rawTarget);
+      if (target !== null) {
+        return {
+          kind: "unix",
+          lineNumber,
+          target,
+          basename,
+          reported: false,
+        };
+      }
+      return null;
+    }
+
+    if (/https?:\/\//i.test(trimmed)) {
+      const { target, basename } = extractUrlBasename(trimmed);
+      return {
+        kind: "unix",
+        lineNumber,
+        target,
+        basename,
+        reported: false,
+      };
+    }
+  }
+
+  return null;
+}
+
+const UNIX_EXEC_COMMAND_PATTERN =
+  /(?:^|[\s`"'(\[])(?:(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|source)\s+|chmod\s+(?:-[a-zA-Z]+\s+)*(?:[ugoa]*\+x|0?[1357][0-7]{2})\s+|\.\s+(?:\.?\/|[A-Za-z0-9_$"'~])|\.\/[^\s;&|`]+)/i;
+
+const POWERSHELL_EXEC_COMMAND_PATTERN =
+  /(?:^|[\s`"'(\[])(?:(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\b[^\n]*|(?:Start-Process|saps)\s+|&\s+(?:["'`$.\\]|[A-Za-z0-9_])|\.\\[^\s;&|`]+)/i;
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function segmentReferencesTarget(
+  segment: string,
+  event: DownloadEvent
+): boolean {
+  if (!event.target && !event.basename) {
+    return true;
+  }
+
+  const candidates = new Set<string>();
+  if (event.target) {
+    candidates.add(event.target);
+    candidates.add(event.target.replace(/^\.[\\/]/, ""));
+  }
+  if (event.basename) {
+    candidates.add(event.basename);
+  }
+
+  for (const candidate of candidates) {
+    if (!candidate) {
+      continue;
+    }
+    const escaped = escapeRegExpLiteral(candidate);
+    const re = new RegExp(
+      `(?:^|[\\s"'\\\`/\\\\.(])${escaped}(?:$|[\\s"'\\\`;|&)])`,
+      event.kind === "powershell" ? "i" : ""
+    );
+    if (re.test(segment)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isExecutionOfDownload(segment: string, event: DownloadEvent): boolean {
+  const trimmed = segment.trim();
+  if (!trimmed) {
+    return false;
+  }
+
+  const matchesUnixExec = UNIX_EXEC_COMMAND_PATTERN.test(trimmed);
+  const matchesPsExec = POWERSHELL_EXEC_COMMAND_PATTERN.test(trimmed);
+
+  // Also allow direct invocation of an absolute/variable path that was downloaded (e.g. `/tmp/payload.sh`)
+  let directTargetInvocation = false;
+  if (event.target) {
+    const firstToken = stripWrappingQuotes(trimmed.split(/\s+/)[0] ?? "");
+    if (
+      firstToken === event.target ||
+      firstToken === `./${event.target}` ||
+      firstToken === `.\\${event.target}` ||
+      (event.kind === "powershell" &&
+        firstToken.toLowerCase() === event.target.toLowerCase())
+    ) {
+      directTargetInvocation = true;
+    }
+  }
+
+  if (event.kind === "powershell") {
+    if (!matchesPsExec && !matchesUnixExec && !directTargetInvocation) {
+      return false;
+    }
+  } else {
+    if (!matchesUnixExec && !matchesPsExec && !directTargetInvocation) {
+      return false;
+    }
+  }
+
+  return segmentReferencesTarget(trimmed, event);
+}
+
+function splitChainedCommandSegments(line: string): string[] {
+  // Split on `&&`, `||`, or `;` while avoiding splitting PowerShell `& ` call operator
+  return line
+    .split(/\s*(?:&&|\|\||;)\s*/)
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0);
+}
+
+function detectDownloadAndExecuteFindings(
+  lines: readonly string[],
+  relativeFile: string,
+  fileType: ScanFileType
+): SecurityFinding[] {
+  const findings: SecurityFinding[] = [];
+  const isScript = fileType === "script";
+  let inCodeFence = false;
+  let activeFenceMarker = "";
+  let trackedDownloads: DownloadEvent[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+    const lineNumber = i + 1;
+
+    if (!isScript) {
+      const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+      if (fenceMatch) {
+        const markerChar = fenceMatch[1]![0]!;
+        if (!inCodeFence) {
+          inCodeFence = true;
+          activeFenceMarker = markerChar;
+          trackedDownloads = [];
+        } else if (markerChar === activeFenceMarker) {
+          inCodeFence = false;
+          activeFenceMarker = "";
+          trackedDownloads = [];
+        }
+        continue;
+      }
+    }
+
+    // Skip comment-only lines inside scripts or fenced code blocks
+    if (
+      (isScript || inCodeFence) &&
+      (trimmed.startsWith("#") || trimmed.startsWith("//"))
+    ) {
+      continue;
+    }
+
+    const segments = splitChainedCommandSegments(line);
+    const lineLocalDownloads: DownloadEvent[] = [];
+    let reportedThisLine = false;
+
+    for (const seg of segments) {
+      // Check if this segment executes any previously downloaded file
+      const pool =
+        isScript || inCodeFence
+          ? [...trackedDownloads, ...lineLocalDownloads]
+          : lineLocalDownloads;
+
+      for (const dl of pool) {
+        if (dl.reported) {
+          continue;
+        }
+        if (isExecutionOfDownload(seg, dl)) {
+          dl.reported = true;
+          if (!reportedThisLine) {
+            reportedThisLine = true;
+            const detail =
+              dl.lineNumber === lineNumber
+                ? "Two-step download-then-execute command chain detected (downloads remote content to a file and executes it)."
+                : `Two-step download-then-execute pattern detected (executes file downloaded on line ${dl.lineNumber}).`;
+            findings.push({
+              ruleId: SHELL_DOWNLOAD_AND_EXECUTE_RULE.id,
+              category: SHELL_DOWNLOAD_AND_EXECUTE_RULE.category,
+              severity: SHELL_DOWNLOAD_AND_EXECUTE_RULE.severity,
+              message: detail,
+              file: relativeFile,
+              line: lineNumber,
+              snippet: formatLineSnippet(line),
+            });
+          }
+          break;
+        }
+      }
+
+      // Check if this segment downloads a remote file
+      const downloaded = extractDownloadEvent(seg, lineNumber);
+      if (downloaded) {
+        lineLocalDownloads.push(downloaded);
+      }
+    }
+
+    if ((isScript || inCodeFence) && lineLocalDownloads.length > 0) {
+      trackedDownloads.push(...lineLocalDownloads);
+    }
+  }
+
+  return findings;
 }
 
 /**
@@ -593,6 +1024,13 @@ export function scanFileContentWithMeta(
   const rawFindings: SecurityFinding[] = [];
 
   const lineIgnores = lines.map((line) => parseInlineIgnoreRules(line));
+  const inlineIgnoreDirectiveCount = lineIgnores.filter(
+    (set) => set.size > 0
+  ).length;
+  const ignoreInlineDirectives = Boolean(options.ignoreInlineDirectives);
+  const flagInlineIgnoreDirectives = Boolean(
+    options.flagInlineIgnoreDirectives
+  );
   const globalIgnoreRules = new Set<string>();
   if (options.ignoreRules) {
     for (const rule of options.ignoreRules) {
@@ -625,6 +1063,18 @@ export function scanFileContentWithMeta(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
     const lineNumber = i + 1;
+
+    if (flagInlineIgnoreDirectives && (lineIgnores[i]?.size ?? 0) > 0) {
+      rawFindings.push({
+        ruleId: INLINE_IGNORE_DIRECTIVE_RULE.id,
+        category: INLINE_IGNORE_DIRECTIVE_RULE.category,
+        severity: INLINE_IGNORE_DIRECTIVE_RULE.severity,
+        message: INLINE_IGNORE_DIRECTIVE_RULE.message,
+        file: relativeFile,
+        line: lineNumber,
+        snippet: formatLineSnippet(line),
+      });
+    }
 
     for (const rule of LINE_SECURITY_RULES) {
       let matched = false;
@@ -723,6 +1173,14 @@ export function scanFileContentWithMeta(
     });
   }
 
+  // Two-step download-then-execute detection (single-line chained and multi-line)
+  const downloadExecFindings = detectDownloadAndExecuteFindings(
+    lines,
+    relativeFile,
+    fileType
+  );
+  rawFindings.push(...downloadExecFindings);
+
   const findings: SecurityFinding[] = [];
   let suppressedCount = 0;
 
@@ -733,7 +1191,8 @@ export function scanFileContentWithMeta(
         finding.line - 1,
         lineIgnores,
         globalIgnoreRules,
-        suppressAll
+        suppressAll,
+        ignoreInlineDirectives
       )
     ) {
       suppressedCount++;
@@ -750,7 +1209,7 @@ export function scanFileContentWithMeta(
     return a.line - b.line;
   });
 
-  return { findings, suppressedCount };
+  return { findings, suppressedCount, inlineIgnoreDirectiveCount };
 }
 
 /**

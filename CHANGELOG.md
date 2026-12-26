@@ -5,6 +5,24 @@ All notable changes to `@farqn/skillguard` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-26
+
+### Security
+
+- **Block Inline `skillguard-ignore` Bypass on Untrusted Sources:**
+  - Added `ignoreInlineDirectives` option (default `false`) to skill scanning and a `--no-ignore` CLI flag to `skillguard scan` for strict CI audits.
+  - `skillguard add` and `skillguard update` now ALWAYS ignore inline `skillguard-ignore` directives when auditing staged external/upstream skills, visibly report detected inline directives and suppressed counts, and emit a `MEDIUM` finding (`SG-SCAN-001`) whenever an untrusted skill attempts to suppress security rules.
+- **Opaque & Executable Binary Detection:**
+  - Stopped silently skipping suspicious binary files during `skillguard scan`. Benign media assets (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.woff`, `.woff2`, `.ttf`, `.otf`, `.mp3`, `.mp4`) continue to be skipped cleanly unless disguised with executable magic bytes.
+  - Emits `HIGH` findings (`BINARY_EXECUTABLE_FILE`) for executables, shared libraries, installers, and bytecode (ELF, PE/MZ, Mach-O, WASM, `.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, `.jar`, `.pyc`, `.pyo`, `.class`, `.msi`, `.app`, `.dmg`, `.deb`, `.rpm`, `.apk`) and `MEDIUM` findings (`BINARY_OPAQUE_FILE`) for other unexpected binary blobs that cannot be statically audited.
+- **Expanded Destructive Command & Two-Step Download-Then-Execute Detection:**
+  - Hardened `SHELL_DESTRUCTIVE_RM` to catch quoted, braced, and reordered-flag destructive targets such as `rm -rf "$HOME"`, `rm -rf "${HOME}"`, `rm -rf '/'`, `rm -rf "~"`, and `rm -fr "$HOME"`.
+  - Added `SHELL_DOWNLOAD_AND_EXECUTE` (`CRITICAL`) to detect single-line chained and multi-line (same script or Markdown code block) download-then-execute patterns across Unix (`curl`/`wget` to file followed by `sh`/`bash`/`zsh`/`chmod +x`/`./`/`python`/`node`/`source`/`. `) and PowerShell (`Invoke-WebRequest`/`iwr`/`curl` `-OutFile` followed by `powershell`/`pwsh`/`Start-Process`/`& `/ `.\`).
+
+### Documentation
+
+- Added a **Limitations & Threat Model** section to `README.md` clarifying the offline static defense-in-depth scope of `skillguard scan`, and documented `--no-ignore`.
+
 ## [1.0.1] - 2026-12-26
 
 ### Fixed

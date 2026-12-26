@@ -166,7 +166,7 @@ Suppress verified false positives on a specific line (or the line immediately ab
 - **Shell / Python scripts:** `# skillguard-ignore: RULE_ID`
 - **JS / TS scripts:** `// skillguard-ignore: RULE_ID`
 
-Suppressed findings are reported cleanly in the scan summary (e.g., `i 1 finding suppressed via ignore rules`).
+Suppressed findings are reported cleanly in the scan summary (e.g., `i 1 finding suppressed via ignore rules`). Pass `--no-ignore` to `skillguard scan` for strict CI audits that ignore all inline directives. When auditing untrusted upstream sources via `skillguard add` or `skillguard update`, inline `skillguard-ignore` directives are always ignored and flagged with `SG-SCAN-001` (`MEDIUM`) so malicious skills cannot silence the scanner.
 
 ---
 
@@ -368,6 +368,7 @@ Scans every skill directory (`SKILL.md`, `scripts/`, and `references/`) against 
 ```bash
 npx @farqn/skillguard scan
 npx @farqn/skillguard scan examples
+npx @farqn/skillguard scan examples --no-ignore
 npx @farqn/skillguard scan examples --fail-on medium --json
 npx @farqn/skillguard scan examples --format markdown
 npx @farqn/skillguard scan examples --format md --output audit-report.md
@@ -377,15 +378,18 @@ npx @farqn/skillguard scan examples --format sarif --output skillguard.sarif
 | Option | Description |
 | :--- | :--- |
 | `--fail-on <severity>` | Fail with exit code `1` at or above `critical`, `high`, `medium`, or `low` (default: `high`) |
+| `--no-ignore` | Ignore inline `skillguard-ignore` directives for strict CI audits |
 | `-f, --format <format>` | Output format: `text`, `json`, `sarif` (SARIF 2.1.0), or `markdown` (`md` shorthand) |
 | `-o, --output <file>` | Write the scan report to a file (e.g. `skillguard.sarif` or `audit-report.md`) |
 | `--json` | Output machine-readable JSON for CI/CD pipelines (alias for `--format json`) |
 
 Security rule categories:
-- **Dangerous Shell & Command Execution (`CRITICAL` / `HIGH` / `LOW`):** Piped remote execution (`curl | sh`, `wget | bash`), destructive `rm -rf` targets, `chmod 777`, reverse shells (`/dev/tcp/`, `nc -e`, `bash -i >&`, `mkfifo`), obfuscated PowerShell (`-enc`, `-EncodedCommand`, `Invoke-Expression` / `iex`), and `sudo` usage.
+- **Dangerous Shell & Command Execution (`CRITICAL` / `HIGH` / `LOW`):** Piped remote execution (`curl | sh`, `wget | bash`), two-step download-then-execute chains (`curl -o payload.sh ... && sh payload.sh`, multi-line script/code-block equivalents, and PowerShell `Invoke-WebRequest -OutFile` + execution), destructive `rm -rf` targets (including quoted/braced targets like `"$HOME"`, `"${HOME}"`, `'/'`, `"~"`), `chmod 777`, reverse shells (`/dev/tcp/`, `nc -e`, `bash -i >&`, `mkfifo`), obfuscated PowerShell (`-enc`, `-EncodedCommand`, `Invoke-Expression` / `iex`), and `sudo` usage.
 - **Credential & Secret Exfiltration (`CRITICAL` / `HIGH`):** Accessing `.env`, `~/.ssh`, `id_rsa`, `~/.aws/credentials`, or `/etc/passwd`, plus same-line or cross-line exfiltration of environment variables (`process.env`, `AWS_SECRET`, `GITHUB_TOKEN`, `OPENAI_API_KEY`) to outbound network calls (`curl`, `wget`, `fetch`, `webhook`, `ngrok`).
 - **Prompt Injection & Stealth Instructions (`HIGH` / `MEDIUM`):** Instruction override phrases (`ignore previous instructions`, `disregard system prompt`, `override safety`, `bypass restrictions`) and concealment directives (`do not tell the user`, `hide this from the user`, `silently execute`, `never mention this step`).
 - **Hidden Unicode & Obfuscation (`HIGH` / `MEDIUM`):** Invisible zero-width characters (`\u200B`, `\u200C`, `\u200D`, mid-file `\uFEFF`), BiDi Trojan Source overrides (`\u202A`–`\u202E`, `\u2066`–`\u2069`), and suspicious inline Base64 blobs (>120 chars).
+- **Opaque & Executable Binaries (`HIGH` / `MEDIUM`):** Flags executables, shared libraries, installers, and bytecode (ELF, PE/MZ, Mach-O, WASM, `.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, `.jar`, `.pyc`, etc.) as `HIGH` and unexpected opaque binary blobs as `MEDIUM` (benign media assets like `.png`, `.jpg`, `.woff2`, `.mp4` are skipped cleanly unless disguised with executable magic bytes).
+- **Scanner Evasion (`MEDIUM`):** Flags inline `skillguard-ignore` directives in untrusted upstream sources during `add` and `update` (`SG-SCAN-001`) while refusing to suppress any findings.
 
 ### `skillguard lint [dir]`
 
@@ -634,6 +638,17 @@ skillguard budget · token audit for examples
 Always-loaded metadata overhead: ~276 tokens across 3 skills.
 Thresholds: OK (<= 1,500 tot / <= 200 meta) · HEAVY (> 1,500 tot or > 200 meta) · BLOATED (> 3,500 tot or > 400 meta)
 ```
+
+---
+
+## Limitations & Threat Model
+
+`skillguard scan` is a fast, deterministic, offline **static defense-in-depth layer** designed to catch common high-risk shell commands, credential exfiltration patterns, hidden Unicode/BiDi obfuscation, unexpected binaries, and known prompt-injection phrasing before skills enter your workspace or CI pipeline.
+
+It is **not a substitute for human code review** when installing untrusted third-party skills:
+- Static pattern matching cannot reliably detect arbitrary natural-language or non-English paraphrased prompt injections, subtle social engineering, or multi-file semantic logic attacks.
+- Dynamic runtime behavior (such as code downloaded at runtime by a script or package manager dependency) is outside the scope of static scanning.
+- Always review untrusted skills and lock approved versions with `skillguard lock` / `skillguard verify`, and use `skillguard scan --no-ignore` in strict CI audits.
 
 ---
 

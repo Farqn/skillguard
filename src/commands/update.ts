@@ -302,6 +302,8 @@ export async function updateSkills(
       const scan = await scanSkill(match, {
         cwd: staged.tempRoot,
         policy: config.scan,
+        ignoreInlineDirectives: true,
+        flagInlineIgnoreDirectives: true,
       });
       const parsedSkill = await parseSkillFile(match.skillFile);
       const lint = await lintSkill(parsedSkill, staged.tempRoot);
@@ -618,6 +620,25 @@ function printUpdateSummary(summary: UpdateSummary): void {
   const dryRunNote = summary.dryRun ? pc.dim(" (no files modified)") : "";
 
   console.log(`${footerIcon} ${parts.join(pc.dim(" · "))}${dryRunNote}`);
+
+  const totalSuppressed = summary.results.reduce(
+    (sum, item) => sum + (item.scan?.suppressedCount ?? 0),
+    0
+  );
+  const totalInlineDirectives = summary.results.reduce(
+    (sum, item) => sum + (item.scan?.inlineIgnoreDirectiveCount ?? 0),
+    0
+  );
+  if (totalSuppressed > 0) {
+    console.log(
+      `${ICONS.note} ${pc.dim(`${totalSuppressed} finding${totalSuppressed === 1 ? "" : "s"} suppressed via ignore rules`)}`
+    );
+  }
+  if (totalInlineDirectives > 0) {
+    console.log(
+      `${ICONS.warning} ${pc.yellow(`${totalInlineDirectives} inline skillguard-ignore directive${totalInlineDirectives === 1 ? "" : "s"} detected in upstream source and ignored`)}`
+    );
+  }
 
   if (summary.lockfileUpdated) {
     console.log(
