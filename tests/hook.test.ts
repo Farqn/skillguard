@@ -1,7 +1,11 @@
+import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const execFileAsync = promisify(execFile);
 import {
   buildManagedHookBlock,
   getHookStatus,
@@ -226,5 +230,81 @@ describe("skillguard hook", () => {
     });
     expect(scanOnlyBlock).toMatch(/_sg_run scan "\$_sg_target"/);
     expect(scanOnlyBlock).not.toContain("_sg_run lint");
+  });
+
+  it(
+    "respects git core.hooksPath (e.g. Husky) and real git worktree common hooks dir",
+    async () => {
+      // 1. core.hooksPath (Husky)
+      const huskyRepo = await createMockRepo(false);
+      await execFileAsync("git", ["init"], { cwd: huskyRepo });
+      await execFileAsync("git", ["config", "core.hooksPath", ".husky"], {
+        cwd: huskyRepo,
+      });
+
+      const huskyInstall = await installHook({ cwd: huskyRepo, silent: true });
+      expect(path.resolve(huskyInstall.hookPath)).toBe(
+        path.resolve(huskyRepo, ".husky", "pre-commit")
+      );
+      expect(await pathExists(path.join(huskyRepo, ".husky", "pre-commit"))).toBe(
+        true
+      );
+
+      // 2. Real git worktree -> hooks must go to the main repo's common .git/hooks
+      const mainRepo = await createMockRepo(false);
+      await execFileAsync("git", ["init"], { cwd: mainRepo });
+      await execFileAsync("git", ["config", "user.email", "test@example.com"], {
+        cwd: mainRepo,
+      });
+      await execFileAsync("git", ["config", "user.name", "Test User"], {
+        cwd: mainRepo,
+      });
+      await writeFile(path.join(mainRepo, "README.md"), "init\n", "utf8");
+      await execFileAsync("git", ["add", "README.md"], { cwd: mainRepo });
+      await execFileAsync("git", ["commit", "-m", "init"], { cwd: mainRepo });
+
+      const wtParent = await createMockRepo(false);
+      const wtDir = path.join(wtParent, "wt-branch");
+      await execFileAsync("git", ["worktree", "add", "-b", "wt-test", wtDir], {
+        cwd: mainRepo,
+      });
+
+      const wtInstall = await installHook({ cwd: wtDir, silent: true });
+      expect(path.resolve(wtInstall.hookPath)).toBe(
+        path.resolve(mainRepo, ".git", "hooks", "pre-commit")
+      );
+    },
+    15_000
+  );
+
+  it("inserts managed block after shebang (before exit 0) and refuses non-shell hooks", async () => {
+    // 1. Existing shell hook with exit 0 -> block must appear after shebang and BEFORE exit 0
+    const repo = await createMockRepo(true);
+    const hookPath = path.join(repo, ".git", "hooks", "pre-commit");
+    await writeFile(
+      hookPath,
+      "#!/bin/sh\necho 'running user checks'\nexit 0\n",
+      "utf8"
+    );
+
+    await installHook({ cwd: repo, silent: true });
+    const content = await readFile(hookPath, "utf8");
+    const shebangIdx = content.indexOf("#!/bin/sh");
+    const blockIdx = content.indexOf(HOOK_START_MARKER);
+    const exitIdx = content.indexOf("exit 0");
+    expect(shebangIdx).toBe(0);
+    expect(blockIdx).toBeGreaterThan(shebangIdx);
+    expect(blockIdx).toBeLessThan(exitIdx);
+
+    // 2. Non-shell (Python) hook -> must stop with clear explanation and preserve file untouched
+    const pyRepo = await createMockRepo(true);
+    const pyHookPath = path.join(pyRepo, ".git", "hooks", "pre-commit");
+    const pyScript = "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n";
+    await writeFile(pyHookPath, pyScript, "utf8");
+
+    await expect(
+      installHook({ cwd: pyRepo, silent: true })
+    ).rejects.toThrow(/non-shell|python3/i);
+    expect(await readFile(pyHookPath, "utf8")).toBe(pyScript);
   });
 });

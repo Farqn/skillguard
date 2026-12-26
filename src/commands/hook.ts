@@ -1,9 +1,15 @@
+import { execFile } from "node:child_process";
 import { chmod, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import pc from "picocolors";
 import { loadConfig, normalizeRelativeDir } from "../registry.js";
 import { ensureDir, lstatSafe, pathExists } from "../utils/fs.js";
 import { ICONS } from "../utils/icons.js";
+
+const execFileAsync = promisify(execFile);
+
+const POSIX_SHELL_NAMES = new Set(["sh", "bash", "dash", "ash", "ksh", "zsh"]);
 
 export const HOOK_START_MARKER = "# >>> skillguard-hook-start";
 export const HOOK_END_MARKER = "# <<< skillguard-hook-end";
@@ -63,14 +69,49 @@ function escapePosixSingleQuoted(value: string): string {
 }
 
 /**
- * Resolves the repository's `.git` directory and `hooks/pre-commit` path by
- * walking upward from `startDir`. Supports both normal `.git` directories and
- * worktree/submodule `.git` pointer files.
+ * Resolves the repository's `.git` directory and effective `hooks/pre-commit`
+ * path. Prefers `git rev-parse --git-path hooks` so `core.hooksPath` (e.g.
+ * Husky) and Git worktrees resolve to the exact directory Git executes, with
+ * an upward `.git` filesystem walk fallback when `git` metadata is minimal.
  */
 export async function locateGitHooks(
   startDir: string = process.cwd()
 ): Promise<GitHookLocation | null> {
-  let current = path.resolve(startDir);
+  const resolvedStart = path.resolve(startDir);
+
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["rev-parse", "--show-toplevel", "--git-dir", "--git-path", "hooks"],
+      {
+        cwd: resolvedStart,
+        timeout: 10_000,
+        windowsHide: true,
+      }
+    );
+    const lines = stdout
+      .replace(/\r\n/g, "\n")
+      .trim()
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+    if (lines.length >= 3) {
+      const repoRoot = path.resolve(resolvedStart, lines[0]!);
+      const gitDir = path.resolve(resolvedStart, lines[1]!);
+      const hooksDir = path.resolve(resolvedStart, lines[2]!);
+      return {
+        repoRoot,
+        gitDir,
+        hooksDir,
+        preCommitPath: path.join(hooksDir, "pre-commit"),
+      };
+    }
+  } catch {
+    // Fall back to upward .git walk (e.g. git unavailable or synthetic fixture dirs)
+  }
+
+  let current = resolvedStart;
 
   while (true) {
     const dotGitPath = path.join(current, ".git");
@@ -93,7 +134,19 @@ export async function locateGitHooks(
       }
 
       if (gitDir) {
-        const hooksDir = path.join(gitDir, "hooks");
+        let commonDir = gitDir;
+        try {
+          const commondirContent = (
+            await readFile(path.join(gitDir, "commondir"), "utf8")
+          ).trim();
+          if (commondirContent.length > 0) {
+            commonDir = path.resolve(gitDir, commondirContent);
+          }
+        } catch {
+          // No commondir file; gitDir itself holds hooks
+        }
+
+        const hooksDir = path.join(commonDir, "hooks");
         return {
           repoRoot: current,
           gitDir,
@@ -274,6 +327,78 @@ async function ensureExecutable(filePath: string): Promise<void> {
   }
 }
 
+function inspectHookShebang(content: string): {
+  isShell: boolean;
+  interpreter: string | null;
+} {
+  const firstLine = content.split("\n", 1)[0]?.trim() ?? "";
+  if (!firstLine.startsWith("#!")) {
+    return { isShell: true, interpreter: null };
+  }
+
+  const tokens = firstLine
+    .slice(2)
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+  if (tokens.length === 0) {
+    return { isShell: true, interpreter: null };
+  }
+
+  const baseName = (raw: string): string =>
+    path.posix
+      .basename(raw.replace(/\\/g, "/"))
+      .replace(/\.exe$/i, "")
+      .toLowerCase();
+
+  let interpreter = baseName(tokens[0]!);
+  if (interpreter === "env") {
+    interpreter = "";
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.startsWith("-") || tok.includes("=")) {
+        continue;
+      }
+      interpreter = baseName(tok);
+      break;
+    }
+  }
+
+  if (!interpreter) {
+    return { isShell: false, interpreter: firstLine };
+  }
+
+  return {
+    isShell: POSIX_SHELL_NAMES.has(interpreter),
+    interpreter,
+  };
+}
+
+function insertManagedBlockAfterShebang(
+  normalized: string,
+  block: string
+): string {
+  if (normalized.startsWith("#!")) {
+    const nlIdx = normalized.indexOf("\n");
+    if (nlIdx === -1) {
+      return `${normalized}\n\n${block}\n`;
+    }
+    const shebangLine = normalized.slice(0, nlIdx);
+    const rest = normalized
+      .slice(nlIdx + 1)
+      .replace(/^\n+/, "")
+      .replace(/\n+$/, "");
+    return rest.length > 0
+      ? `${shebangLine}\n\n${block}\n\n${rest}\n`
+      : `${shebangLine}\n\n${block}\n`;
+  }
+
+  const trimmed = normalized.replace(/^\n+/, "").replace(/\n+$/, "");
+  return trimmed.length > 0
+    ? `#!/bin/sh\n\n${block}\n\n${trimmed}\n`
+    : `#!/bin/sh\n\n${block}\n`;
+}
+
 async function allocateHookBackupPath(hookPath: string): Promise<string> {
   let candidate = `${hookPath}.bak`;
   let counter = 1;
@@ -349,11 +474,13 @@ export async function installHook(
       await ensureExecutable(git.preCommitPath);
       action = "installed";
     } else {
-      const trimmedExisting = normalized.replace(/\n+$/, "");
-      const combined =
-        trimmedExisting.length > 0
-          ? `${trimmedExisting}\n\n${block}\n`
-          : `#!/bin/sh\n\n${block}\n`;
+      const shebang = inspectHookShebang(normalized);
+      if (!shebang.isShell) {
+        throw new Error(
+          `Existing pre-commit hook uses a non-shell interpreter (${shebang.interpreter ?? "unknown"}). Refusing to inject POSIX sh code into it. Invoke "skillguard scan" manually from that hook, or pass --force to back it up and replace it with a managed shell hook.`
+        );
+      }
+      const combined = insertManagedBlockAfterShebang(normalized, block);
       await writeFile(git.preCommitPath, combined, "utf8");
       await ensureExecutable(git.preCommitPath);
       action = "appended";
