@@ -285,6 +285,10 @@ program
     "Also sync optional secondary directories (e.g. .agents/skills for Antigravity)"
   )
   .option("--copy", "Copy files instead of creating symlinks/junctions")
+  .option(
+    "--overwrite",
+    "Back up and replace conflicting unmanaged or locally modified target directories"
+  )
   .option("--dry-run", "Preview sync changes without writing to disk")
   .option(
     "--clean",
@@ -297,18 +301,23 @@ program
       all?: boolean;
       includeOptional?: boolean;
       copy?: boolean;
+      overwrite?: boolean;
       dryRun?: boolean;
       clean?: boolean;
     }) => {
-      await syncSkills({
+      const summary = await syncSkills({
         source: opts.source,
         agents: opts.agents ? [opts.agents] : undefined,
         all: opts.all,
         includeOptional: opts.includeOptional,
         copy: opts.copy,
+        overwrite: opts.overwrite,
         dryRun: opts.dryRun,
         clean: opts.clean,
       });
+      if (summary.totals.conflicts > 0) {
+        process.exitCode = 1;
+      }
     }
   );
 

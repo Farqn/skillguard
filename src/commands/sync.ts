@@ -25,6 +25,7 @@ export interface SyncOptions {
   all?: boolean;
   includeOptional?: boolean;
   copy?: boolean;
+  overwrite?: boolean;
   dryRun?: boolean;
   clean?: boolean;
   silent?: boolean;
@@ -35,6 +36,8 @@ export interface SyncedSkillEntry {
   action: SyncAction;
   method: LinkMethod;
   fallbackUsed: boolean;
+  reason?: string;
+  backupPath?: string;
 }
 
 export interface TargetSyncResult {
@@ -53,6 +56,7 @@ export interface SyncSummary {
   totals: {
     synced: number;
     skipped: number;
+    conflicts: number;
     cleaned: number;
     fallbacks: number;
   };
@@ -111,6 +115,7 @@ export async function syncSkills(
   const includeOptional =
     options.includeOptional ?? Boolean(config.includeOptionalDirs);
   const useCopy = options.copy ?? config.mode === "copy";
+  const overwrite = Boolean(options.overwrite);
   const dryRun = Boolean(options.dryRun);
   const clean = Boolean(options.clean);
 
@@ -129,6 +134,7 @@ export async function syncSkills(
   const targets: TargetSyncResult[] = [];
   let synced = 0;
   let skipped = 0;
+  let conflicts = 0;
   let cleanedCount = 0;
   let fallbacks = 0;
 
@@ -155,6 +161,7 @@ export async function syncSkills(
       const res = await linkOrCopyDir(skill.skillDir, destDir, {
         copy: useCopy,
         dryRun,
+        overwrite,
       });
 
       entries.push({
@@ -162,10 +169,14 @@ export async function syncSkills(
         action: res.action,
         method: res.method,
         fallbackUsed: res.fallbackUsed,
+        ...(res.reason ? { reason: res.reason } : {}),
+        ...(res.backupPath ? { backupPath: res.backupPath } : {}),
       });
 
       if (res.action === "skipped") {
         skipped++;
+      } else if (res.action === "conflict") {
+        conflicts++;
       } else {
         synced++;
       }
@@ -201,19 +212,20 @@ export async function syncSkills(
     totals: {
       synced,
       skipped,
+      conflicts,
       cleaned: cleanedCount,
       fallbacks,
     },
   };
 
   if (!options.silent) {
-    printSyncSummary(summary);
+    printSyncSummary(summary, cwd);
   }
 
   return summary;
 }
 
-function printSyncSummary(summary: SyncSummary): void {
+function printSyncSummary(summary: SyncSummary, cwd: string): void {
   const modeLabel =
     summary.mode === "copy"
       ? "copy"
@@ -247,6 +259,9 @@ function printSyncSummary(summary: SyncSummary): void {
       const fallbackTag = entry.fallbackUsed
         ? ` ${pc.yellow("(copied — symlink fallback)")}`
         : "";
+      const backupTag = entry.backupPath
+        ? ` ${pc.dim(`(backed up to ${path.relative(cwd, entry.backupPath).replace(/\\/g, "/")})`)}`
+        : "";
 
       switch (entry.action) {
         case "linked": {
@@ -266,7 +281,7 @@ function printSyncSummary(summary: SyncSummary): void {
         case "updated": {
           const verb = summary.dryRun ? "would update" : "updated";
           console.log(
-            `    ${pc.cyan("~")} ${entry.skill} ${pc.dim(`${verb} (${entry.method})`)}${fallbackTag}`
+            `    ${pc.cyan("~")} ${entry.skill} ${pc.dim(`${verb} (${entry.method})`)}${fallbackTag}${backupTag}`
           );
           break;
         }
@@ -274,6 +289,14 @@ function printSyncSummary(summary: SyncSummary): void {
           console.log(
             `    ${pc.dim("=")} ${pc.dim(entry.skill)} ${pc.dim("up to date")}`
           );
+          break;
+        case "conflict":
+          console.log(
+            `    ${ICONS.warning} ${pc.yellow(entry.skill)} ${pc.yellow("conflict — preserved")}`
+          );
+          if (entry.reason) {
+            console.log(`      ${pc.dim(entry.reason)}`);
+          }
           break;
       }
     }
@@ -289,6 +312,13 @@ function printSyncSummary(summary: SyncSummary): void {
     pc.green(`${summary.totals.synced} synced`),
     pc.dim(`${summary.totals.skipped} skipped`),
   ];
+  if (summary.totals.conflicts > 0) {
+    parts.push(
+      pc.yellow(
+        `${summary.totals.conflicts} conflict${summary.totals.conflicts === 1 ? "" : "s"}`
+      )
+    );
+  }
   if (summary.totals.cleaned > 0) {
     parts.push(pc.red(`${summary.totals.cleaned} cleaned`));
   }
@@ -296,10 +326,20 @@ function printSyncSummary(summary: SyncSummary): void {
     parts.push(pc.yellow(`${summary.totals.fallbacks} copy fallback`));
   }
 
-  const footerIcon = summary.dryRun ? ICONS.info : ICONS.success;
+  const footerIcon =
+    summary.totals.conflicts > 0
+      ? ICONS.warning
+      : summary.dryRun
+        ? ICONS.info
+        : ICONS.success;
   const footerNote = summary.dryRun
     ? pc.dim(" (no files modified)")
     : "";
   console.log(`${footerIcon} ${parts.join(pc.dim(" · "))}${footerNote}`);
+  if (summary.totals.conflicts > 0) {
+    console.log(
+      `${ICONS.note} ${pc.dim("Conflicting target directories were left untouched. Review them or pass --overwrite to back up and replace.")}`
+    );
+  }
   console.log();
 }
