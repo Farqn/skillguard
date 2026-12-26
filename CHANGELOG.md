@@ -5,6 +5,26 @@ All notable changes to `@farqn/skillguard` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **Protect Unmanaged Target Directories in `skillguard sync`:** Refuses to delete unmanaged or locally modified target directories that differ from the source in both symlink and copy modes, reporting them as conflicts. Tracks skillguard-managed copies via `.skillguard-sync.json` so unmodified copies update cleanly, and adds `--overwrite` to back up conflicting entries under `.skillguard-backups/` before replacing them.
+- **Exclude `node_modules` and `.git` During `add` and `update`:** `copyDirectorySafe` during `add` and `replaceDirectoryAtomically` during `update` now always skip `.git` and `node_modules` so unscanned/unverified files cannot be installed, and emit a clear warning whenever `node_modules` is present in the source.
+- **Restore Home Subpath Detection in `SHELL_DESTRUCTIVE_RM`:** Restored detection of destructive `rm -rf` targeting home subdirectories such as `~/Documents` and `"$HOME/projects"` (including quoted and `${HOME}` variants) while continuing to permit safe targets like `./dist`, `node_modules`, and targeted `$HOME/.cache/<tool>` cleanup.
+- **Security-Gate `skillguard watch` Syncing:** Skills exceeding `--fail-on` (or when `scan` errors) are no longer synced during `watch`. Emits explicit warnings when a previously synced skill becomes unsafe, including noting immediate visibility to agents in symlink mode.
+- **Verify Media Magic Bytes Before Skipping Assets:** `inspectBinaryFile` now validates file header magic bytes for allowed media extensions (`.png`, `.jpg`, `.gif`, `.webp`, `.ico`, `.woff`, `.woff2`, `.ttf`, `.otf`, `.mp3`, `.mp4`). Text files disguised with media extensions (e.g., shell scripts named `x.png`) are scanned as text and flagged with `MEDIA_EXTENSION_MISMATCH` (`MEDIUM`).
+- **Strict `--no-ignore` Support for CI, Hooks, and Watch:** Added `no-ignore` input to `action.yml` (recommended for repositories accepting external PRs) and `--no-ignore` CLI flags to `skillguard hook install` and `skillguard watch`.
+
+### Fixed
+
+- **Preserve Local Edits in `skillguard update`:** Compares installed skill integrity against `skillguard.lock.json` and skips locally modified skills unless `--overwrite-local` is passed (separate from `--force`).
+- **Back Up Unmanaged Pre-Commit Hooks on `hook install --force`:** Saves existing unmanaged hooks to `pre-commit.bak` (numbered `.bak.1`, etc. if present) and prints the backup path before overwriting.
+- **Root-Level Git Repository Skill Naming:** `skillguard add` now resolves root-level Git repository skill names from valid frontmatter `name` (falling back to the repository name with `validateSkillNameSafe`) instead of installing as `repo`, while excluding `.git` and preserving `update` compatibility for legacy `repo` lockfile entries.
+- **Per-Skill Failure Isolation in `skillguard update`:** Catches fetch/staging errors per skill as `FAILED`, continues processing remaining skills, persists successful updates to `skillguard.lock.json`, and exits non-zero.
+- **Pre-Commit Hook Staged Auditing & Compatibility:** `skillguard hook` now resolves the hooks directory via `git rev-parse --git-path hooks` (supporting `core.hooksPath` / Husky and Git worktrees), extracts staged Git index contents into a temporary directory across all changed skills (including outside `sourceDir`), inserts the managed block after the shebang (before `exit 0`), and refuses to inject POSIX shell code into non-shell hooks (e.g. Python).
+- **Reduce False Positives in `SHELL_DOWNLOAD_AND_EXECUTE` and `CRED_ENV_EXFILTRATION`:** `SHELL_DOWNLOAD_AND_EXECUTE` no longer matches unrelated commands when a download target is unknown (and treats bare `wget <url>` as targeting `index.html`). `CRED_ENV_EXFILTRATION` now scopes cross-line Markdown correlation to the same fenced code block and reports same-line plain-prose Markdown mentions at `MEDIUM`.
+
 ## [1.0.2] - 2026-12-26
 
 ### Security

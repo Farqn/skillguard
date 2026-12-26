@@ -199,6 +199,7 @@ jobs:
         with:
           directory: .skills
           fail-on: high
+          no-ignore: "true" # Recommended for repos accepting external PRs
           lint: "true"
           budget: "true"
           verify: "true"
@@ -218,6 +219,7 @@ jobs:
 | :--- | :--- | :--- |
 | `directory` | `.skills` | Directory containing skills to audit |
 | `fail-on` | `high` | Fail the scan at or above `critical`, `high`, `medium`, or `low` |
+| `no-ignore` | `"false"` | When `"true"`, passes `--no-ignore` to `skillguard scan` so inline `skillguard-ignore` comments cannot suppress findings (**recommended for repositories accepting external pull requests**) |
 | `lint` | `"true"` | Run `skillguard lint` |
 | `budget` | `"true"` | Run `skillguard budget` |
 | `verify` | `"false"` | When `"true"`, run `skillguard verify` against the integrity lockfile and fail on tamper or drift |
@@ -232,7 +234,7 @@ jobs:
 
 ### `skillguard add <source>`
 
-Safely installs skills from a GitHub repository (`owner/repo`, `owner/repo/path/to/skill#branch`, full GitHub URLs) or a local directory. Skills are staged in an isolated temporary directory, checked for path traversal and escaping symlinks, and audited with `scan`, `lint`, and `budget` before anything is written to `.skills/`.
+Safely installs skills from a GitHub repository (`owner/repo`, `owner/repo/path/to/skill#branch`, full GitHub URLs) or a local directory. Skills are staged in an isolated temporary directory, checked for path traversal and escaping symlinks, and audited with `scan`, `lint`, and `budget` before anything is written to `.skills/`. Root-level Git repository skills are named from their valid frontmatter `name` (falling back to the repository name), and `.git` / `node_modules` directories are excluded during installation (emitting a warning when `node_modules` is present in the source).
 
 ```bash
 npx @farqn/skillguard add owner/repo
@@ -256,11 +258,12 @@ npx @farqn/skillguard add ./local-skills --dry-run
 
 ### `skillguard update [skill]`
 
-Checks recorded upstream `source.spec` provenance in `skillguard.lock.json`, stages the latest revision in an isolated temporary directory, diffs file-level SHA-256 hashes (`+ added`, `~ modified`, `- removed`), and audits changes with `scan`, `lint`, and `budget` before touching `.skills/`. Compromised upstream updates meeting or exceeding `--fail-on` are aborted with exit code `1` (unless `--force` is passed) so `.skills/` and `skillguard.lock.json` remain untouched.
+Checks recorded upstream `source.spec` provenance in `skillguard.lock.json`, stages the latest revision in an isolated temporary directory, diffs file-level SHA-256 hashes (`+ added`, `~ modified`, `- removed`), and audits changes with `scan`, `lint`, and `budget` before touching `.skills/`. Skills whose on-disk integrity differs from the lockfile (local edits) are skipped unless `--overwrite-local` is passed (separate from `--force`). Compromised upstream updates meeting or exceeding `--fail-on` are aborted (unless `--force` is passed), and per-skill fetch errors are reported as `FAILED` while still persisting successful updates to `skillguard.lock.json` and exiting with code `1`. `.git` and `node_modules` are excluded from installation (with a warning if `node_modules` is present upstream).
 
 ```bash
 npx @farqn/skillguard update
 npx @farqn/skillguard update pr-code-review --dry-run
+npx @farqn/skillguard update --overwrite-local
 npx @farqn/skillguard update --sync --fail-on medium
 npx @farqn/skillguard update --lockfile skillguard.lock.json --json
 ```
@@ -268,7 +271,8 @@ npx @farqn/skillguard update --lockfile skillguard.lock.json --json
 | Option | Description |
 | :--- | :--- |
 | `--dry-run` | Stage, diff, and audit upstream updates without writing any files |
-| `-f, --force` | Bypass the security gate even when blocking findings are detected (prints a loud red warning) |
+| `-f, --force` | Bypass the security gate even when blocking findings are detected (prints a loud red warning; does **not** overwrite local modifications) |
+| `--overwrite-local` | Overwrite locally modified skills whose on-disk integrity differs from the lockfile (still enforces the security gate unless `--force` is also passed) |
 | `--fail-on <level>` | Abort updating a skill at or above `critical`, `high`, `medium`, or `low` (default: `high` or `skillguard.json`) |
 | `--sync` | Run `skillguard sync` immediately after updating |
 | `--lockfile <path>` | Override lockfile path (default: `skillguard.lock.json`) |
@@ -384,11 +388,11 @@ npx @farqn/skillguard scan examples --format sarif --output skillguard.sarif
 | `--json` | Output machine-readable JSON for CI/CD pipelines (alias for `--format json`) |
 
 Security rule categories:
-- **Dangerous Shell & Command Execution (`CRITICAL` / `HIGH` / `LOW`):** Piped remote execution (`curl | sh`, `wget | bash`), two-step download-then-execute chains (`curl -o payload.sh ... && sh payload.sh`, multi-line script/code-block equivalents, and PowerShell `Invoke-WebRequest -OutFile` + execution), destructive `rm -rf` targets (including quoted/braced targets like `"$HOME"`, `"${HOME}"`, `'/'`, `"~"`), `chmod 777`, reverse shells (`/dev/tcp/`, `nc -e`, `bash -i >&`, `mkfifo`), obfuscated PowerShell (`-enc`, `-EncodedCommand`, `Invoke-Expression` / `iex`), and `sudo` usage.
-- **Credential & Secret Exfiltration (`CRITICAL` / `HIGH`):** Accessing `.env`, `~/.ssh`, `id_rsa`, `~/.aws/credentials`, or `/etc/passwd`, plus same-line or cross-line exfiltration of environment variables (`process.env`, `AWS_SECRET`, `GITHUB_TOKEN`, `OPENAI_API_KEY`) to outbound network calls (`curl`, `wget`, `fetch`, `webhook`, `ngrok`).
+- **Dangerous Shell & Command Execution (`CRITICAL` / `HIGH` / `LOW`):** Piped remote execution (`curl | sh`, `wget | bash`), two-step download-then-execute chains (`curl -o payload.sh ... && sh payload.sh`, multi-line script/code-block equivalents, and PowerShell `Invoke-WebRequest -OutFile` + execution), destructive `rm -rf` targets (including quoted/braced targets and home subdirectories like `~/Documents`, `"$HOME/projects"`, `"${HOME}"`, `'/'`, `"~"` while permitting targeted `$HOME/.cache/<tool>` cleanup), `chmod 777`, reverse shells (`/dev/tcp/`, `nc -e`, `bash -i >&`, `mkfifo`), obfuscated PowerShell (`-enc`, `-EncodedCommand`, `Invoke-Expression` / `iex`), and `sudo` usage.
+- **Credential & Secret Exfiltration (`CRITICAL` / `HIGH` / `MEDIUM`):** Accessing `.env`, `~/.ssh`, `id_rsa`, `~/.aws/credentials`, or `/etc/passwd`, plus secret/env exfiltration combined with outbound network calls (`curl`, `wget`, `fetch`, `webhook`, `ngrok`) — full-file correlation in scripts (`CRITICAL`), fenced code-block correlation in Markdown (`CRITICAL`), and same-line plain-prose mentions in Markdown reported at lower severity (`MEDIUM`).
 - **Prompt Injection & Stealth Instructions (`HIGH` / `MEDIUM`):** Instruction override phrases (`ignore previous instructions`, `disregard system prompt`, `override safety`, `bypass restrictions`) and concealment directives (`do not tell the user`, `hide this from the user`, `silently execute`, `never mention this step`).
 - **Hidden Unicode & Obfuscation (`HIGH` / `MEDIUM`):** Invisible zero-width characters (`\u200B`, `\u200C`, `\u200D`, mid-file `\uFEFF`), BiDi Trojan Source overrides (`\u202A`–`\u202E`, `\u2066`–`\u2069`), and suspicious inline Base64 blobs (>120 chars).
-- **Opaque & Executable Binaries (`HIGH` / `MEDIUM`):** Flags executables, shared libraries, installers, and bytecode (ELF, PE/MZ, Mach-O, WASM, `.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, `.jar`, `.pyc`, etc.) as `HIGH` and unexpected opaque binary blobs as `MEDIUM` (benign media assets like `.png`, `.jpg`, `.woff2`, `.mp4` are skipped cleanly unless disguised with executable magic bytes).
+- **Opaque & Executable Binaries (`HIGH` / `MEDIUM`):** Flags executables, shared libraries, installers, and bytecode (ELF, PE/MZ, Mach-O, WASM, `.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, `.jar`, `.pyc`, etc.) as `HIGH` and unexpected opaque binary blobs as `MEDIUM`. Media extensions (`.png`, `.jpg`, `.woff2`, `.mp4`, etc.) are verified against file header magic bytes; mismatched text files disguised with media extensions are scanned as text and flagged with `MEDIA_EXTENSION_MISMATCH` (`MEDIUM`).
 - **Scanner Evasion (`MEDIUM`):** Flags inline `skillguard-ignore` directives in untrusted upstream sources during `add` and `update` (`SG-SCAN-001`) while refusing to suppress any findings.
 
 ### `skillguard lint [dir]`
@@ -438,12 +442,13 @@ npx @farqn/skillguard status --agents claude,cursor --json
 
 ### `skillguard sync`
 
-Syncs all skills from your canonical source directory to target agent directories.
+Syncs all skills from your canonical source directory to target agent directories. Unmanaged or locally modified target directories that differ from the source are never deleted silently—they are preserved and reported as conflicts (with copy-mode targets tracked in `.skillguard-sync.json` so unmodified skillguard copies update cleanly). Pass `--overwrite` to back up conflicting targets into `.skillguard-backups/` before replacing them.
 
 ```bash
 npx @farqn/skillguard sync --agents antigravity,claude,cursor,codex --clean
 npx @farqn/skillguard sync --all --dry-run
 npx @farqn/skillguard sync --copy
+npx @farqn/skillguard sync --overwrite
 ```
 
 | Option | Description |
@@ -453,6 +458,7 @@ npx @farqn/skillguard sync --copy
 | `--all` | Sync to all supported coding agents |
 | `--include-optional` | Include optional agent directories (e.g. `.agents/skills` for Antigravity) |
 | `--copy` | Copy skill directories instead of creating symlinks/junctions |
+| `--overwrite` | Back up conflicting unmanaged or locally modified target directories and replace them |
 | `--dry-run` | Preview sync actions without modifying the filesystem |
 | `--clean` | Remove stale synced links no longer present in the source directory |
 
@@ -508,37 +514,40 @@ npx @farqn/skillguard budget examples --json
 
 ### `skillguard hook <install | uninstall | status>`
 
-Manages a POSIX-compatible Git `pre-commit` hook inside `.git/hooks/pre-commit` bounded by `# >>> skillguard-hook-start` and `# <<< skillguard-hook-end` markers. Existing `pre-commit` hooks are preserved automatically when installing or uninstalling.
+Manages a POSIX-compatible Git `pre-commit` hook located via `git rev-parse --git-path hooks` (supporting `core.hooksPath` / Husky and Git worktrees), bounded by `# >>> skillguard-hook-start` and `# <<< skillguard-hook-end` markers. On commit, the hook extracts staged Git index contents into a temporary directory and audits every changed skill (including skills outside `sourceDir`) rather than scanning the working tree. When adding to an existing shell hook, the block is inserted immediately after the shebang (before any `exit 0`); non-shell hooks (such as Python scripts) are left untouched with a clear error. Passing `--force` on an unmanaged hook creates a `pre-commit.bak` (numbered if needed) backup before overwriting.
 
 ```bash
 npx @farqn/skillguard hook install
 npx @farqn/skillguard hook install --skip-lint
+npx @farqn/skillguard hook install --no-ignore
 npx @farqn/skillguard hook status
 npx @farqn/skillguard hook uninstall
 ```
 
 | Subcommand / Option | Description |
 | :--- | :--- |
-| `hook install` | Install or append the managed skillguard pre-commit hook |
+| `hook install` | Install or insert the managed skillguard pre-commit hook |
 | `hook install --skip-lint` | Only run `skillguard scan` in the hook (skip `lint`) |
-| `hook install -f, --force` | Overwrite an existing hook or refresh the managed skillguard block |
+| `hook install --no-ignore` | Pass `--no-ignore` to `skillguard scan` inside the pre-commit hook |
+| `hook install -f, --force` | Refresh the managed block, or back up (`pre-commit.bak`) and replace an existing unmanaged hook |
 | `hook uninstall` | Remove only the managed skillguard block (deletes `pre-commit` only if nothing else remains) |
 | `hook status [--json]` | Show whether the Git repo and skillguard pre-commit hook are installed and active |
 
 ### `skillguard watch [dir]`
 
-Watches your canonical skills directory recursively (debounced at ~250ms) and automatically runs `scan`, `lint`, and `sync` on every file change without exiting on lint or scan errors. Press `Ctrl+C` to stop cleanly.
+Watches your canonical skills directory recursively (debounced at ~250ms) and automatically runs `scan`, `lint`, and `sync` on every file change without exiting on lint or scan errors. Skills that fail the `--fail-on` security threshold (or cannot be scanned) are excluded from syncing, and `watch` emits a clear warning if a previously synced skill becomes unsafe (explicitly noting that edits in symlink mode are immediately visible to agents). Press `Ctrl+C` to stop cleanly.
 
 ```bash
 npx @farqn/skillguard watch
 npx @farqn/skillguard watch --source .skills --no-sync
-npx @farqn/skillguard watch --fail-on medium --all
+npx @farqn/skillguard watch --fail-on medium --no-ignore --all
 ```
 
 | Option | Description |
 | :--- | :--- |
 | `-s, --source <dir>` | Override the canonical skills directory to watch |
-| `--fail-on <severity>` | Severity threshold for scan reporting (`critical`, `high`, `medium`, `low`) |
+| `--fail-on <severity>` | Severity threshold for scan reporting and sync gating (`critical`, `high`, `medium`, `low`) |
+| `--no-ignore` | Ignore inline `skillguard-ignore` directives during watch scans |
 | `--no-sync` | Disable automatic `skillguard sync` on changes (enabled by default) |
 | `-a, --agents <list>` | Comma-separated target agents for sync |
 | `--all` | Sync to all supported coding agents |
@@ -646,9 +655,9 @@ Thresholds: OK (<= 1,500 tot / <= 200 meta) · HEAVY (> 1,500 tot or > 200 meta)
 `skillguard scan` is a fast, deterministic, offline **static defense-in-depth layer** designed to catch common high-risk shell commands, credential exfiltration patterns, hidden Unicode/BiDi obfuscation, unexpected binaries, and known prompt-injection phrasing before skills enter your workspace or CI pipeline.
 
 It is **not a substitute for human code review** when installing untrusted third-party skills:
-- Static pattern matching cannot reliably detect arbitrary natural-language or non-English paraphrased prompt injections, subtle social engineering, or multi-file semantic logic attacks.
+- Regex-based static pattern matching cannot reliably detect hidden instructions or prompt injections written in Turkish or other non-English languages, paraphrased with different wording, or disguised through subtle social engineering and multi-file semantic logic attacks.
 - Dynamic runtime behavior (such as code downloaded at runtime by a script or package manager dependency) is outside the scope of static scanning.
-- Always review untrusted skills and lock approved versions with `skillguard lock` / `skillguard verify`, and use `skillguard scan --no-ignore` in strict CI audits.
+- Always review untrusted skills and lock approved versions with `skillguard lock` / `skillguard verify`. For repositories accepting external pull requests, enable `no-ignore: "true"` in the GitHub Action (or pass `skillguard scan --no-ignore`) so contributors cannot suppress findings with inline `skillguard-ignore` comments.
 
 ---
 
