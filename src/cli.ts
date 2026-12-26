@@ -3,14 +3,17 @@ import pc from "picocolors";
 import pkg from "../package.json";
 import { addSkills } from "./commands/add.js";
 import { budgetDirectory } from "./commands/budget.js";
+import { runDoctor } from "./commands/doctor.js";
 import { getHookStatus, installHook, uninstallHook } from "./commands/hook.js";
 import { importSkills } from "./commands/import.js";
 import { initSkill } from "./commands/init.js";
 import { lintDirectory } from "./commands/lint.js";
 import { lockSkills, verifySkills } from "./commands/lock.js";
+import { removeSkill } from "./commands/remove.js";
 import { scanDirectory } from "./commands/scan.js";
 import { checkStatus } from "./commands/status.js";
 import { syncSkills } from "./commands/sync.js";
+import { updateSkills } from "./commands/update.js";
 import { watchSkills } from "./commands/watch.js";
 import { ALL_AGENT_IDS } from "./registry.js";
 import { ICONS } from "./utils/icons.js";
@@ -69,6 +72,115 @@ program
         dryRun: opts.dryRun,
         sync: opts.sync,
         lock: opts.lock,
+        json: opts.json,
+      });
+      if (summary.shouldFail) {
+        process.exitCode = 1;
+      }
+    }
+  );
+
+program
+  .command("update")
+  .description(
+    "Safely check, audit, and update skills from their recorded upstream source provenance"
+  )
+  .argument("[skill]", "Specific skill name to update (omit to check all tracked skills)")
+  .option("--dry-run", "Stage, diff, and audit upstream updates without writing files")
+  .option("-f, --force", "Bypass the security gate even when blocking findings are detected")
+  .option(
+    "--fail-on <level>",
+    "Abort updating a skill if findings meet or exceed severity (critical, high, medium, low; default: high or config)"
+  )
+  .option("--sync", "Run skillguard sync immediately after updating")
+  .option("--lockfile <path>", "Path to lockfile (default: skillguard.lock.json)")
+  .option("-d, --dest <dir>", "Destination skills directory (default: sourceDir from config or .skills)")
+  .option("--json", "Output update audit and diff report as JSON")
+  .action(
+    async (
+      skill: string | undefined,
+      opts: {
+        dryRun?: boolean;
+        force?: boolean;
+        failOn?: string;
+        sync?: boolean;
+        lockfile?: string;
+        dest?: string;
+        json?: boolean;
+      }
+    ) => {
+      const summary = await updateSkills(skill, {
+        dryRun: opts.dryRun,
+        force: opts.force,
+        failOn: opts.failOn,
+        sync: opts.sync,
+        lockfile: opts.lockfile,
+        dest: opts.dest,
+        json: opts.json,
+      });
+      if (summary.shouldFail) {
+        process.exitCode = 1;
+      }
+    }
+  );
+
+program
+  .command("remove")
+  .alias("rm")
+  .description(
+    "Cleanly remove a skill from .skills/, synced agent directories, and skillguard.lock.json"
+  )
+  .argument("<skill>", "Skill name to remove from the canonical skills directory")
+  .option("--dry-run", "Preview removal actions without modifying files")
+  .option("--keep-lock", "Do not prune the skill entry from skillguard.lock.json")
+  .option("-d, --dest <dir>", "Canonical skills directory (default: sourceDir from config or .skills)")
+  .option("--lockfile <path>", "Path to lockfile (default: skillguard.lock.json)")
+  .option("--json", "Output removal summary as JSON")
+  .action(
+    async (
+      skill: string,
+      opts: {
+        dryRun?: boolean;
+        keepLock?: boolean;
+        dest?: string;
+        lockfile?: string;
+        json?: boolean;
+      }
+    ) => {
+      await removeSkill(skill, {
+        dryRun: opts.dryRun,
+        keepLock: opts.keepLock,
+        dest: opts.dest,
+        lockfile: opts.lockfile,
+        json: opts.json,
+      });
+    }
+  );
+
+program
+  .command("doctor")
+  .description(
+    "Run a unified workspace health check across config, scan, lint, budget, lockfile, sync, and Git hook"
+  )
+  .argument("[dir]", "Directory containing skills (default: sourceDir from config or .skills)")
+  .option("--strict", "Fail if configured token budget thresholds in skillguard.json are exceeded")
+  .option("--lockfile <path>", "Path to lockfile (default: skillguard.lock.json)")
+  .option("--no-fail", "Always exit with code 0 even when hard errors are detected")
+  .option("--json", "Output unified health check report as JSON")
+  .action(
+    async (
+      dir: string | undefined,
+      opts: {
+        strict?: boolean;
+        lockfile?: string;
+        fail?: boolean;
+        json?: boolean;
+      }
+    ) => {
+      const summary = await runDoctor(dir, {
+        strict: opts.strict,
+        lockfile: opts.lockfile,
+        noFail: opts.fail === false,
         json: opts.json,
       });
       if (summary.shouldFail) {

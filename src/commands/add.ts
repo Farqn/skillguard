@@ -72,7 +72,7 @@ export interface AddSummary {
   audits: StagedSkillAudit[];
 }
 
-async function discoverStagedSkillsRecursive(
+export async function discoverStagedSkillsRecursive(
   rootDir: string,
   maxDepth = 3
 ): Promise<DiscoveredSkill[]> {

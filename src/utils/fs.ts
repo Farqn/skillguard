@@ -1,9 +1,11 @@
+import { randomBytes } from "node:crypto";
 import {
   cp,
   lstat,
   mkdir,
   readdir,
   readlink,
+  rename,
   rm,
   symlink,
   unlink,
@@ -66,12 +68,60 @@ export function normalizePathForCompare(filePath: string): string {
   return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
 }
 
-async function resolveSymlinkTarget(linkPath: string): Promise<string | null> {
+export async function resolveSymlinkTarget(
+  linkPath: string
+): Promise<string | null> {
   try {
     const rawTarget = await readlink(linkPath);
     return path.resolve(path.dirname(linkPath), rawTarget);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Atomically replaces `destDir` with the contents of `srcDir` by staging a copy
+ * on the same filesystem as `destDir` and swapping directories via `rename`.
+ * Restores the previous directory if the swap fails.
+ */
+export async function replaceDirectoryAtomically(
+  srcDir: string,
+  destDir: string
+): Promise<void> {
+  const absSrc = path.resolve(srcDir);
+  const absDest = path.resolve(destDir);
+  const parentDir = path.dirname(absDest);
+  const baseName = path.basename(absDest);
+  const nonce = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+  const stagingPath = path.join(parentDir, `.skillguard-tmp-${baseName}-${nonce}`);
+  const backupPath = path.join(parentDir, `.skillguard-bak-${baseName}-${nonce}`);
+
+  await ensureDir(parentDir);
+
+  let movedOldToBackup = false;
+  let movedNewToDest = false;
+
+  try {
+    await cp(absSrc, stagingPath, { recursive: true, force: true });
+
+    const existing = await lstatSafe(absDest);
+    if (existing) {
+      await rename(absDest, backupPath);
+      movedOldToBackup = true;
+    }
+
+    await rename(stagingPath, absDest);
+    movedNewToDest = true;
+  } catch (err) {
+    if (movedOldToBackup && !movedNewToDest) {
+      await rename(backupPath, absDest).catch(() => {});
+    }
+    await removeEntry(stagingPath).catch(() => {});
+    throw err;
+  }
+
+  if (movedOldToBackup) {
+    await removeEntry(backupPath).catch(() => {});
   }
 }
 

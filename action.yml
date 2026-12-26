@@ -23,6 +23,14 @@ inputs:
     description: "Run skillguard budget against the skills directory"
     required: false
     default: "true"
+  verify:
+    description: "Run skillguard verify against the integrity lockfile and fail on tamper or drift"
+    required: false
+    default: "false"
+  lockfile:
+    description: "Path to the integrity lockfile when verify is enabled (default: skillguard.lock.json)"
+    required: false
+    default: "skillguard.lock.json"
   sarif-file:
     description: "Optional output path for a SARIF 2.1.0 report (e.g. skillguard.sarif)"
     required: false
@@ -100,3 +108,14 @@ runs:
       run: |
         set -euo pipefail
         node "$ACTION_PATH/dist/cli.js" budget "$TARGET_DIR"
+
+    - name: Run skillguard verify
+      if: inputs.verify == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        TARGET_DIR: ${{ inputs.directory }}
+        LOCKFILE: ${{ inputs.lockfile }}
+      run: |
+        set -euo pipefail
+        node "$ACTION_PATH/dist/cli.js" verify "$TARGET_DIR" --lockfile "$LOCKFILE"

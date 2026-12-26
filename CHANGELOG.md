@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to `@farqn/skillguard` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **Safe Upstream Updater (`skillguard update [skill]`):**
+  - Reads `skillguard.lock.json` (or `--lockfile <path>`) to check recorded upstream `source.spec` provenance for one or all tracked skills, skipping untracked/local skills with a clear note.
+  - Stages latest upstream revisions into an isolated temporary directory with path-traversal and escaping-symlink guards, diffs file-level SHA-256 hashes (`+ added`, `~ modified`, `- removed`), and skips writing when already `UP TO DATE`.
+  - Runs `scan`, `lint`, and `budget` on staged updates before touching `.skills/`, enforcing `--fail-on <level>` (unless overridden with `--force`), atomically replacing `.skills/<skill>`, updating `skillguard.lock.json`, and supporting `--dry-run`, `--sync`, and `--json`.
+- **Clean Skill Remover (`skillguard remove <skill>` / `rm`):**
+  - Validates skill names against path traversal and removes the canonical skill directory from `.skills/` (or `--dest <dir>`).
+  - Safely cleans up matching symlinks/junctions pointing to the skill and exact unmodified synced copies across all supported agent directories without deleting unrelated user files.
+  - Prunes the removed skill from `skillguard.lock.json` unless `--keep-lock` is specified, with full `--dry-run` and `--json` support.
+- **Unified Workspace Health Check (`skillguard doctor [dir]`):**
+  - Runs a single fast diagnostic pass over Config, Security Scan, Spec Lint, Token Budget, Integrity Lockfile, Agent Sync Status, and Git Pre-commit Hook with scannable pass/warn/fail/info indicators.
+  - Exits with code `1` on hard errors (critical/high scan findings, lint errors, `--strict` budget violations, or lockfile drift) unless `--no-fail` is passed; supports `--lockfile <path>` and `--json`.
+- **GitHub Action Lockfile Verification (`action.yml`):**
+  - Added optional `verify` (default: `"false"`) and `lockfile` (default: `"skillguard.lock.json"`) inputs to run `skillguard verify` in CI and fail on tamper or drift.
+
+## [0.2.0] - 2026-04-01
+
+### Added
+
+- **Safe Skill Installer (`skillguard add <source>`):** Isolated temporary staging for GitHub shorthand (`owner/repo[/path][#branch]`), full GitHub/Git URLs, and local directories with pre-install `scan`, `lint`, and `budget` gating, path-traversal and escaping-symlink protection, `--dry-run`, `--force`, `--overwrite`, `--sync`, `--lock`, and `--json`.
+- **Supply-Chain Integrity Lockfile (`skillguard lock` & `skillguard verify`):** Deterministic SHA-256 file and aggregate hashing into `skillguard.lock.json` (`version: 1`) with provenance tracking and `OK` / `MODIFIED` / `UNTRACKED` / `MISSING` drift reporting.
+- **Security & Prompt Injection Scanner (`skillguard scan`):** Static rules for dangerous shell commands, credential exfiltration, prompt injection/stealth concealment, hidden Unicode/BiDi Trojan Source characters, and suspicious Base64 blobs, plus custom regex policies (`scan.customRules`), `ignoreRules`/`ignorePaths`, inline `skillguard-ignore` directives, and `text` / `json` / `sarif` (SARIF 2.1.0) outputs.
+- **Reusable GitHub Action (`action.yml`):** Composite GitHub Action running `scan`, `lint`, and `budget` with optional SARIF 2.1.0 upload for GitHub Code Scanning.
+- **Existing Repo Migration (`skillguard import`):** Discovers unlinked skills across agent directories, detects conflicts via SHA-256 hashing, and consolidates them into `.skills/`.
+- **Sync Health Dashboard (`skillguard status`):** Tabular sync health report (`SYNCED`, `OUTDATED`, `NOT SYNCED`, `BROKEN`) across all configured coding agents.
+- **Git Pre-commit Hook Manager (`skillguard hook install | uninstall | status`):** POSIX-compatible, marker-bounded pre-commit hook management preserving existing user hooks.
+- **Live Watch Mode (`skillguard watch`):** Recursive debounced file watcher re-running `scan`, `lint`, and `sync` on save.
+- **Linter Auto-Fixer (`skillguard lint --fix`):** Safe, non-destructive auto-fixes for YAML formatting, line endings, trailing whitespace, BOM, and mismatched `name` fields.
+- **Strict Budget Enforcement (`skillguard budget --strict`):** Configurable `budget.maxMetadataTokens` and `budget.maxSkillTokens` thresholds in `skillguard.json`.
+
+## [0.1.0] - 2026-03-01
+
+### Added
+
+- **Skill Scaffolding (`skillguard init <skill-name>`):** Scaffolds spec-compliant `SKILL.md` skills and default `skillguard.json` configuration.
+- **Multi-Agent Skill Sync (`skillguard sync`):** Syncs canonical `.skills/` across Antigravity, Claude Code, Cursor, OpenAI Codex, Windsurf, and GitHub Copilot using Windows junctions / POSIX relative symlinks with automatic copy fallback, `--copy`, `--dry-run`, and `--clean`.
+- **Agent Skills Spec Linter (`skillguard lint`):** Validates YAML frontmatter, strict `kebab-case` naming, directory matching, description length, non-standard keys, line limits, and broken resource links.
+- **Offline Token Budget Auditor (`skillguard budget`):** Estimates always-loaded metadata vs. body token costs with `OK` / `HEAVY` / `BLOATED` status badges.

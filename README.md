@@ -15,7 +15,9 @@ Developers routinely switch between **Antigravity**, **Claude Code**, **Cursor**
 
 ## Features
 
-- **Safe Skill Installer (`add`):** Stages skills from GitHub (`owner/repo`, `owner/repo/path#branch`, full URLs) or local directories into an isolated temp directory, runs `scan`, `lint`, and `budget`, and blocks installation if security findings meet or exceed `--fail-on`—before touching `.skills/`. Supports `--lock` (and auto-updates an existing `skillguard.lock.json`) with source provenance.
+- **Safe Skill Installer (`add`) & Upstream Updater (`update`):** Stages skills from GitHub (`owner/repo`, `owner/repo/path#branch`, full URLs) or local directories into an isolated temp directory, runs `scan`, `lint`, and `budget`, and blocks unsafe installs or compromised upstream updates if security findings meet or exceed `--fail-on`—before touching `.skills/`. Supports `--lock`, file-level diffs, atomic replacement, and provenance tracking in `skillguard.lock.json`.
+- **Clean Skill Remover (`remove` / `rm`):** Removes a skill from `.skills/`, safely cleans matching symlinks/junctions and exact synced copies across agent directories (preserving unrelated user files), and prunes its entry from `skillguard.lock.json`.
+- **Unified Workspace Health Check (`doctor`):** Runs a single fast diagnostic pass across Config, Security Scan, Spec Lint, Token Budget, Integrity Lockfile, Agent Sync Status, and Git Pre-commit Hook with scannable pass/warn/fail/info indicators.
 - **Supply-Chain Integrity Lockfile (`lock` & `verify`):** Generates a deterministic, Git-friendly `skillguard.lock.json` containing per-file and aggregate SHA-256 hashes (plus optional install provenance), and verifies skills on disk to catch tampered, added, deleted, untracked, or missing skills in CI.
 - **Existing Repo Migration (`import`):** Discovers unlinked skills scattered across `.claude/skills`, `.cursor/skills`, `.agent/skills`, `.agents/skills`, `.windsurf/skills`, and `.github/skills`, detects conflicts via content hashes, and consolidates them into `.skills/`.
 - **Security & Prompt Injection Scanner (`scan`):** Audits `SKILL.md`, `scripts/`, `references/`, and `assets/` for piped remote shell execution (`curl | sh`), destructive commands, reverse shells, obfuscated PowerShell, `.env`/SSH/AWS credential exfiltration, prompt injection & stealth concealment instructions, hidden zero-width/BiDi Trojan Source characters, suspicious Base64 blobs, and user-defined regex policies (`scan.customRules`)—with `--fail-on` CI gates, `skillguard.json` ignore policies, inline `skillguard-ignore` directives, `--format <text|json|sarif>`, and `--output <file>` for GitHub Code Scanning.
@@ -40,6 +42,15 @@ Run commands directly without installing globally:
 ```bash
 # Safely stage, scan, and install a skill from GitHub or a local folder
 npx @farqn/skillguard add owner/repo --dry-run
+
+# Check and safely apply upstream updates for tracked skills
+npx @farqn/skillguard update --dry-run
+
+# Cleanly remove a skill from .skills/, agent dirs, and skillguard.lock.json
+npx @farqn/skillguard remove my-skill
+
+# Run a single unified health check across your entire workspace
+npx @farqn/skillguard doctor
 
 # Migrate existing scattered agent skills into canonical .skills/
 npx @farqn/skillguard import --dry-run
@@ -185,6 +196,8 @@ jobs:
           fail-on: high
           lint: "true"
           budget: "true"
+          verify: "true"
+          lockfile: skillguard.lock.json
           sarif-file: skillguard.sarif
           node-version: "20"
 
@@ -201,6 +214,8 @@ jobs:
 | `fail-on` | `high` | Fail the scan at or above `critical`, `high`, `medium`, or `low` |
 | `lint` | `"true"` | Run `skillguard lint` |
 | `budget` | `"true"` | Run `skillguard budget` |
+| `verify` | `"false"` | When `"true"`, run `skillguard verify` against the integrity lockfile and fail on tamper or drift |
+| `lockfile` | `skillguard.lock.json` | Path to the integrity lockfile used when `verify` is `"true"` |
 | `sarif-file` | `""` | When non-empty, writes SARIF 2.1.0 output to this path and exposes it via `outputs.sarif-file` |
 | `node-version` | `"20"` | Node.js version used to execute `skillguard` |
 
@@ -231,6 +246,64 @@ npx @farqn/skillguard add ./local-skills --dry-run
 | `--sync` | Run `skillguard sync` immediately after installing |
 | `--lock` | Update `skillguard.lock.json` with installed skill hashes and provenance (also automatic if `skillguard.lock.json` already exists) |
 | `--json` | Output staging audit and install report as JSON |
+
+### `skillguard update [skill]`
+
+Checks recorded upstream `source.spec` provenance in `skillguard.lock.json`, stages the latest revision in an isolated temporary directory, diffs file-level SHA-256 hashes (`+ added`, `~ modified`, `- removed`), and audits changes with `scan`, `lint`, and `budget` before touching `.skills/`. Compromised upstream updates meeting or exceeding `--fail-on` are aborted with exit code `1` (unless `--force` is passed) so `.skills/` and `skillguard.lock.json` remain untouched.
+
+```bash
+npx @farqn/skillguard update
+npx @farqn/skillguard update pr-code-review --dry-run
+npx @farqn/skillguard update --sync --fail-on medium
+npx @farqn/skillguard update --lockfile skillguard.lock.json --json
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--dry-run` | Stage, diff, and audit upstream updates without writing any files |
+| `-f, --force` | Bypass the security gate even when blocking findings are detected (prints a loud red warning) |
+| `--fail-on <level>` | Abort updating a skill at or above `critical`, `high`, `medium`, or `low` (default: `high` or `skillguard.json`) |
+| `--sync` | Run `skillguard sync` immediately after updating |
+| `--lockfile <path>` | Override lockfile path (default: `skillguard.lock.json`) |
+| `-d, --dest <dir>` | Override canonical skills directory (default: `sourceDir` from config or `.skills`) |
+| `--json` | Output update audit and diff report as JSON |
+
+### `skillguard remove <skill>` (alias: `rm`)
+
+Cleanly deletes a skill from `.skills/`, removes matching symlinks/junctions and exact unmodified synced copies across all supported agent directories (never deleting unrelated user files), and prunes the skill from `skillguard.lock.json`.
+
+```bash
+npx @farqn/skillguard remove old-skill
+npx @farqn/skillguard rm old-skill --dry-run
+npx @farqn/skillguard remove old-skill --keep-lock
+npx @farqn/skillguard remove old-skill --dest .skills --json
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--dry-run` | Preview removal actions without modifying files |
+| `--keep-lock` | Preserve the skill entry in `skillguard.lock.json` |
+| `-d, --dest <dir>` | Override canonical skills directory (default: `sourceDir` from config or `.skills`) |
+| `--lockfile <path>` | Override lockfile path (default: `skillguard.lock.json`) |
+| `--json` | Output removal summary as JSON |
+
+### `skillguard doctor [dir]`
+
+Runs a single fast diagnostic pass over your workspace and prints a scannable checklist covering Config, Security Scan, Spec Lint, Token Budget, Integrity Lockfile, Agent Sync Status, and Git Pre-commit Hook. Exits with code `1` if hard errors (critical/high scan findings, lint errors, `--strict` budget violations, or lockfile drift) are detected unless `--no-fail` is passed.
+
+```bash
+npx @farqn/skillguard doctor
+npx @farqn/skillguard doctor examples
+npx @farqn/skillguard doctor --strict --lockfile skillguard.lock.json
+npx @farqn/skillguard doctor --no-fail --json
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--strict` | Fail if configured `budget.maxMetadataTokens` or `budget.maxSkillTokens` thresholds are exceeded |
+| `--lockfile <path>` | Override lockfile path (default: `skillguard.lock.json`) |
+| `--no-fail` | Always exit with code `0` even when hard errors are detected |
+| `--json` | Output unified health check report as JSON |
 
 ### `skillguard lock [dir]`
 
