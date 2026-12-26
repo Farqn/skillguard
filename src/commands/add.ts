@@ -1,4 +1,4 @@
-import { cp, readdir, stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import pc from "picocolors";
 import {
@@ -21,7 +21,7 @@ import {
   SEVERITY_RANK,
   type SecuritySeverity,
 } from "../security/rules.js";
-import { ensureDir, pathExists, removeEntry } from "../utils/fs.js";
+import { copyDirectorySafe, ensureDir, pathExists, removeEntry } from "../utils/fs.js";
 import {
   parseSkillSource,
   stageSourceToTemp,
@@ -270,10 +270,7 @@ export async function addSkills(
         if (await pathExists(targetSkillDir)) {
           await removeEntry(targetSkillDir);
         }
-        await cp(candidate.skillDir, targetSkillDir, {
-          recursive: true,
-          force: true,
-        });
+        await copyDirectorySafe(candidate.skillDir, targetSkillDir);
         installed.push(candidate.name);
         installedDiscovered.push({
           name: candidate.name,

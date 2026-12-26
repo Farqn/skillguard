@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import {
-  cp,
   lstat,
   mkdtemp,
   readdir,
@@ -12,7 +11,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { normalizePathForCompare } from "./fs.js";
+import { copyDirectorySafe, normalizePathForCompare } from "./fs.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -282,7 +281,7 @@ export async function validateNoEscapingSymlinks(
       const stats = await lstat(entryPath);
 
       if (stats.isSymbolicLink()) {
-        const rawTarget = await readlink(entryPath);
+        const rawTarget = (await readlink(entryPath)).replace(/^\\\\\?\\/, "");
         const resolvedTarget = path.resolve(path.dirname(entryPath), rawTarget);
 
         if (!isPathInsideRoot(absRoot, resolvedTarget)) {
@@ -293,19 +292,21 @@ export async function validateNoEscapingSymlinks(
         }
 
         // Also check realpath if the target exists, to catch chained symlinks escaping
+        let realTarget: string;
         try {
-          const realTarget = await realpath(entryPath);
-          if (!isPathInsideRoot(realRoot, realTarget)) {
-            const relEntry = path.relative(absRoot, entryPath).replace(/\\/g, "/");
-            throw new Error(
-              `Security violation: symlink "${relEntry}" inside skill "${path.basename(absRoot)}" resolves outside the skill directory.`
-            );
-          }
+          realTarget = await realpath(entryPath);
         } catch {
           // Dangling symlink pointing within the directory is still unsafe
           const relEntry = path.relative(absRoot, entryPath).replace(/\\/g, "/");
           throw new Error(
             `Security violation: dangling symlink "${relEntry}" inside skill "${path.basename(absRoot)}" is not permitted.`
+          );
+        }
+
+        if (!isPathInsideRoot(realRoot, realTarget)) {
+          const relEntry = path.relative(absRoot, entryPath).replace(/\\/g, "/");
+          throw new Error(
+            `Security violation: symlink "${relEntry}" inside skill "${path.basename(absRoot)}" resolves outside the skill directory.`
           );
         }
         continue;
@@ -334,16 +335,15 @@ export async function stageSourceToTemp(
 
   try {
     if (parsed.kind === "local") {
+      // Validate escaping/dangling symlinks BEFORE staging so we never attempt
+      // to recreate malicious symlinks (which also avoids EPERM on non-elevated Windows).
+      await validateNoEscapingSymlinks(parsed.localPath);
+
       const folderName = path.basename(parsed.localPath) || "source";
       const stagedDir = path.join(tempRoot, folderName);
 
-      await cp(parsed.localPath, stagedDir, {
-        recursive: true,
-        verbatimSymlinks: true,
-        filter: (src) => {
-          const base = path.basename(src);
-          return base !== ".git" && base !== "node_modules";
-        },
+      await copyDirectorySafe(parsed.localPath, stagedDir, {
+        skipNames: new Set([".git", "node_modules"]),
       });
 
       return {

@@ -1,12 +1,15 @@
 import { randomBytes } from "node:crypto";
 import {
+  copyFile,
   cp,
   lstat,
   mkdir,
   readdir,
   readlink,
+  realpath,
   rename,
   rm,
+  stat,
   symlink,
   unlink,
 } from "node:fs/promises";
@@ -81,6 +84,143 @@ export async function resolveSymlinkTarget(
 }
 
 /**
+ * Copies a directory tree safely without hitting Windows `EPERM` on symlinks/junctions.
+ * Rejects any symlink that resolves outside `srcDir`, and recreates safe internal
+ * symlinks cleanly (using `"junction"` for directories on Windows, with copy fallback
+ * when unprivileged file symlinks are unavailable).
+ */
+export async function copyDirectorySafe(
+  srcDir: string,
+  destDir: string,
+  options: { skipNames?: ReadonlySet<string> } = {}
+): Promise<void> {
+  const absSrc = path.resolve(srcDir);
+  const absDest = path.resolve(destDir);
+  const realSrcRoot = (await realpath(absSrc).catch(() => absSrc)).replace(
+    /^\\\\\?\\/,
+    ""
+  );
+  const normSrcRoot = normalizePathForCompare(realSrcRoot);
+  const skipNames = options.skipNames;
+
+  interface PendingSymlink {
+    destEntry: string;
+    realTarget: string;
+    targetIsDir: boolean;
+  }
+
+  const pendingSymlinks: PendingSymlink[] = [];
+
+  async function walkCopy(
+    currentSrc: string,
+    currentDest: string
+  ): Promise<void> {
+    await mkdir(currentDest, { recursive: true });
+    const entries = await readdir(currentSrc, { withFileTypes: true });
+
+    for (const entry of entries) {
+      if (skipNames?.has(entry.name)) {
+        continue;
+      }
+
+      const srcEntry = path.join(currentSrc, entry.name);
+      const destEntry = path.join(currentDest, entry.name);
+      const stats = await lstat(srcEntry);
+
+      if (stats.isSymbolicLink()) {
+        let realTarget: string;
+        try {
+          realTarget = (await realpath(srcEntry)).replace(/^\\\\\?\\/, "");
+        } catch {
+          const relEntry = path.relative(absSrc, srcEntry).replace(/\\/g, "/");
+          throw new Error(
+            `Security violation: dangling symlink "${relEntry}" inside skill "${path.basename(absSrc)}" is not permitted.`
+          );
+        }
+
+        const normTarget = normalizePathForCompare(realTarget);
+        const relFromRoot = path.relative(normSrcRoot, normTarget);
+        const isInside =
+          normSrcRoot === normTarget ||
+          (relFromRoot.length > 0 &&
+            !relFromRoot.startsWith("..") &&
+            !path.isAbsolute(relFromRoot));
+
+        if (!isInside) {
+          const relEntry = path.relative(absSrc, srcEntry).replace(/\\/g, "/");
+          throw new Error(
+            `Security violation: symlink "${relEntry}" inside skill "${path.basename(absSrc)}" resolves outside the skill directory.`
+          );
+        }
+
+        const targetStats = await stat(realTarget);
+        pendingSymlinks.push({
+          destEntry,
+          realTarget,
+          targetIsDir: targetStats.isDirectory(),
+        });
+        continue;
+      }
+
+      if (stats.isDirectory()) {
+        await walkCopy(srcEntry, destEntry);
+      } else if (stats.isFile()) {
+        await copyFile(srcEntry, destEntry);
+      }
+    }
+  }
+
+  await walkCopy(absSrc, absDest);
+
+  const isWin = process.platform === "win32";
+  for (const item of pendingSymlinks) {
+    const relTargetFromRoot = path.relative(realSrcRoot, item.realTarget);
+    const stagedTarget = path.resolve(absDest, relTargetFromRoot);
+
+    if (isWin) {
+      if (item.targetIsDir) {
+        try {
+          await symlink(stagedTarget, item.destEntry, "junction");
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code ?? "";
+          if (!SYMLINK_FALLBACK_CODES.has(code)) {
+            throw err;
+          }
+          const normStagedTarget = normalizePathForCompare(stagedTarget);
+          const normDestEntry = normalizePathForCompare(item.destEntry);
+          const relCheck = path.relative(normStagedTarget, normDestEntry);
+          const isSelfOrAncestor =
+            normStagedTarget === normDestEntry ||
+            (relCheck.length > 0 &&
+              !relCheck.startsWith("..") &&
+              !path.isAbsolute(relCheck));
+          if (!isSelfOrAncestor) {
+            await cp(stagedTarget, item.destEntry, {
+              recursive: true,
+              force: true,
+              dereference: true,
+            });
+          }
+        }
+      } else {
+        try {
+          await symlink(stagedTarget, item.destEntry, "file");
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code ?? "";
+          if (!SYMLINK_FALLBACK_CODES.has(code)) {
+            throw err;
+          }
+          await copyFile(stagedTarget, item.destEntry);
+        }
+      }
+    } else {
+      const relLink = path.relative(path.dirname(item.destEntry), stagedTarget);
+      await symlink(relLink, item.destEntry, item.targetIsDir ? "dir" : "file");
+    }
+  }
+}
+
+/**
  * Atomically replaces `destDir` with the contents of `srcDir` by staging a copy
  * on the same filesystem as `destDir` and swapping directories via `rename`.
  * Restores the previous directory if the swap fails.
@@ -103,7 +243,7 @@ export async function replaceDirectoryAtomically(
   let movedNewToDest = false;
 
   try {
-    await cp(absSrc, stagingPath, { recursive: true, force: true });
+    await copyDirectorySafe(absSrc, stagingPath);
 
     const existing = await lstatSafe(absDest);
     if (existing) {
