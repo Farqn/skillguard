@@ -310,6 +310,14 @@ export const BINARY_OPAQUE_RULE: SecurityRuleInfo = {
     "Unexpected opaque binary file detected; binary blobs cannot be statically audited.",
 };
 
+export const MEDIA_EXTENSION_MISMATCH_RULE: SecurityRuleInfo = {
+  id: "MEDIA_EXTENSION_MISMATCH",
+  category: "scanner-evasion",
+  severity: "MEDIUM",
+  message:
+    "File has a media extension whose magic bytes do not match its header; contents were scanned as text.",
+};
+
 export const ALL_SECURITY_RULE_INFO: readonly SecurityRuleInfo[] = [
   ...LINE_SECURITY_RULES.map(({ id, category, severity, message }) => ({
     id,
@@ -322,6 +330,7 @@ export const ALL_SECURITY_RULE_INFO: readonly SecurityRuleInfo[] = [
   INLINE_IGNORE_DIRECTIVE_RULE,
   BINARY_EXECUTABLE_RULE,
   BINARY_OPAQUE_RULE,
+  MEDIA_EXTENSION_MISMATCH_RULE,
 ];
 
 // Patterns for secret/environment variable access + outbound network exfiltration
