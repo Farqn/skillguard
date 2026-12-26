@@ -34,6 +34,7 @@ export interface StagedSource {
   tempRoot: string;
   stagedTargetDir: string;
   parsed: ParsedSource;
+  resolvedRef?: string;
   cleanup: () => Promise<void>;
 }
 
@@ -375,6 +376,21 @@ export async function stageSourceToTemp(
       throw new Error(`Failed to clone "${parsed.repoUrl}": ${message}`);
     }
 
+    let resolvedRef: string | undefined = parsed.branch;
+    try {
+      const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+        cwd: cloneDir,
+        timeout: 10_000,
+        windowsHide: true,
+      });
+      const sha = stdout.trim();
+      if (sha.length > 0) {
+        resolvedRef = sha;
+      }
+    } catch {
+      // Keep parsed.branch fallback if rev-parse fails
+    }
+
     let stagedTargetDir = cloneDir;
     if (parsed.subpath) {
       const resolvedSubpath = path.resolve(cloneDir, parsed.subpath);
@@ -395,6 +411,7 @@ export async function stageSourceToTemp(
       tempRoot,
       stagedTargetDir,
       parsed,
+      ...(resolvedRef ? { resolvedRef } : {}),
       cleanup,
     };
   } catch (err) {

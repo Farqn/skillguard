@@ -33,3 +33,47 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+  test-action:
+    name: Self-test action.yml
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run local skillguard action against clean example skill
+        id: audit
+        uses: ./
+        with:
+          directory: examples/pr-code-review
+          fail-on: high
+          lint: "true"
+          budget: "true"
+          sarif-file: skillguard.sarif
+
+      - name: Verify generated SARIF report
+        shell: bash
+        env:
+          SARIF_OUT: ${{ steps.audit.outputs.sarif-file }}
+        run: |
+          set -euo pipefail
+          test "$SARIF_OUT" = "skillguard.sarif"
+          test -f skillguard.sarif
+          node -e '
+            const fs = require("node:fs");
+            const sarif = JSON.parse(fs.readFileSync("skillguard.sarif", "utf8"));
+            if (sarif.version !== "2.1.0") {
+              throw new Error("Expected SARIF version 2.1.0, got " + sarif.version);
+            }
+            if (!Array.isArray(sarif.runs) || sarif.runs.length !== 1) {
+              throw new Error("Expected exactly 1 SARIF run");
+            }
+            if (sarif.runs[0].tool.driver.name !== "skillguard") {
+              throw new Error("Unexpected SARIF driver name");
+            }
+            if (!Array.isArray(sarif.runs[0].results) || sarif.runs[0].results.length !== 0) {
+              throw new Error("Expected 0 findings for clean example skill");
+            }
+            console.log("Verified skillguard.sarif (SARIF 2.1.0, 0 findings)");
+          '

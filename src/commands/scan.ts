@@ -4,6 +4,8 @@ import pc from "picocolors";
 import { discoverSkills, type DiscoveredSkill } from "../parser.js";
 import { loadConfig, normalizeRelativeDir, type ScanPolicyConfig } from "../registry.js";
 import {
+  classifySkillFileType,
+  compileCustomRules,
   parseSeverityThreshold,
   scanFileContentWithMeta,
   SEVERITY_RANK,
@@ -154,7 +156,12 @@ async function collectFilesRecursive(dirPath: string): Promise<string[]> {
 
   const files: string[] = [];
   for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules") {
+    if (
+      entry.name === ".git" ||
+      entry.name === "node_modules" ||
+      entry.name.toLowerCase() === ".ds_store" ||
+      entry.name.toLowerCase() === "thumbs.db"
+    ) {
       continue;
     }
 
@@ -177,15 +184,10 @@ async function collectFilesRecursive(dirPath: string): Promise<string[]> {
 }
 
 async function collectSkillFiles(skill: DiscoveredSkill): Promise<string[]> {
-  const files: string[] = [skill.skillFile];
-  const scriptsFiles = await collectFilesRecursive(
-    path.join(skill.skillDir, "scripts")
-  );
-  const referenceFiles = await collectFilesRecursive(
-    path.join(skill.skillDir, "references")
-  );
-  files.push(...scriptsFiles, ...referenceFiles);
-  return files;
+  const allFiles = await collectFilesRecursive(skill.skillDir);
+  const normSkillFile = path.resolve(skill.skillFile);
+  const others = allFiles.filter((filePath) => path.resolve(filePath) !== normSkillFile);
+  return [skill.skillFile, ...others];
 }
 
 function isPathIgnored(
@@ -228,6 +230,9 @@ export async function scanSkill(
     typeof cwdOrOptions === "string" ? undefined : cwdOrOptions.policy;
   const ignoreRules = policy?.ignoreRules ?? [];
   const ignorePaths = policy?.ignorePaths ?? [];
+  const compiledCustomRules = policy?.customRules
+    ? compileCustomRules(policy.customRules)
+    : [];
 
   const files = await collectSkillFiles(skill);
   const findings: SecurityFinding[] = [];
@@ -254,6 +259,7 @@ export async function scanSkill(
       .relative(skill.skillDir, filePath)
       .replace(/\\/g, "/");
     const skillRelativeFile = `${skill.name}/${relInsideSkill}`;
+    const fileType = classifySkillFileType(relInsideSkill);
     const suppressAll = isPathIgnored(
       relativeFile,
       skillRelativeFile,
@@ -264,6 +270,8 @@ export async function scanSkill(
       scanFileContentWithMeta(content, relativeFile, {
         ignoreRules,
         suppressAll,
+        customRules: compiledCustomRules,
+        fileType,
       });
 
     suppressedCount += fileSuppressed;
@@ -354,7 +362,11 @@ export async function scanDirectory(
   if (format === "json") {
     serializedReport = JSON.stringify(summary, null, 2);
   } else if (format === "sarif") {
-    serializedReport = JSON.stringify(generateSarifReport(summary), null, 2);
+    serializedReport = JSON.stringify(
+      generateSarifReport(summary, config.scan?.customRules),
+      null,
+      2
+    );
   }
 
   if (options.output) {

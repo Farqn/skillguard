@@ -282,4 +282,80 @@ describe("SARIF 2.1.0 generation", () => {
     expect(results[0]?.level).toBe("error");
     expect(results[0]?.locations[0]?.physicalLocation.region.startLine).toBe(8);
   });
+
+  it("includes custom rule metadata (id, title, severity) in SARIF driver.rules and results", async () => {
+    const root = await createTempDir();
+    const skillDir = path.join(root, ".skills", "corp-skill");
+    await mkdir(skillDir, { recursive: true });
+
+    await writeFile(
+      path.join(skillDir, "SKILL.md"),
+      [
+        "---",
+        "name: corp-skill",
+        "description: Skill fixture testing custom rule inclusion in SARIF 2.1.0.",
+        "---",
+        "",
+        "Endpoint: https://internal.corp.example/v1",
+      ].join("\n"),
+      "utf8"
+    );
+
+    await writeFile(
+      path.join(root, "skillguard.json"),
+      JSON.stringify(
+        {
+          sourceDir: ".skills",
+          agents: ["claude"],
+          scan: {
+            customRules: [
+              {
+                id: "ORG-001",
+                severity: "HIGH",
+                title: "Internal domain reference",
+                message: "Skill references internal corporate domain.",
+                pattern: "internal\\.corp\\.example",
+                flags: "i",
+                fileTypes: ["skill", "script", "reference"],
+              },
+            ],
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const outFile = "custom.sarif";
+    await scanDirectory(".skills", {
+      cwd: root,
+      format: "sarif",
+      output: outFile,
+      silent: true,
+    });
+
+    const sarif = JSON.parse(
+      await readFile(path.join(root, outFile), "utf8")
+    ) as SarifLog;
+    const run = sarif.runs[0]!;
+
+    const customDescriptor = run.tool.driver.rules.find(
+      (r) => r.id === "ORG-001"
+    );
+    expect(customDescriptor).toBeDefined();
+    expect(customDescriptor?.shortDescription.text).toBe(
+      "Internal domain reference"
+    );
+    expect(customDescriptor?.defaultConfiguration.level).toBe("error");
+    expect(customDescriptor?.properties.severity).toBe("HIGH");
+
+    expect(run.results).toHaveLength(1);
+    expect(run.results[0]?.ruleId).toBe("ORG-001");
+    expect(run.results[0]?.ruleIndex).toBe(0);
+    expect(run.results[0]?.level).toBe("error");
+    expect(run.results[0]?.message.text).toBe(
+      "Skill references internal corporate domain."
+    );
+  });
 });

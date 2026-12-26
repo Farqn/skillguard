@@ -4,6 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scanDirectory } from "../src/commands/scan.js";
 import {
+  classifySkillFileType,
+  compileCustomRules,
   parseSeverityThreshold,
   scanFileContent,
 } from "../src/security/rules.js";
@@ -319,5 +321,187 @@ describe("scanDirectory integration", () => {
         String(args[0]).includes("7 findings suppressed via ignore rules")
       )
     ).toBe(true);
+  });
+
+  it("supports customRules in skillguard.json with fileTypes filtering and inline/global ignore suppression", async () => {
+    const root = await createTempDir();
+    const skillsRoot = path.join(root, ".skills");
+    const skillDir = path.join(skillsRoot, "org-policy-skill");
+    await mkdir(path.join(skillDir, "scripts"), { recursive: true });
+    await mkdir(path.join(skillDir, "references"), { recursive: true });
+    await mkdir(path.join(skillDir, "assets"), { recursive: true });
+
+    await writeFile(
+      path.join(skillDir, "SKILL.md"),
+      [
+        "---",
+        "name: org-policy-skill",
+        "description: Skill used to test custom security rules and file type filtering.",
+        "---",
+        "",
+        "Contact https://INTERNAL.CORP.EXAMPLE/docs for help.",
+        "<!-- skillguard-ignore: ORG-001 -->",
+        "Ignored link: https://internal.corp.example/allowed",
+        "Mentioning forbidden-script-token in SKILL.md should not match script-only rule.",
+      ].join("\n"),
+      "utf8"
+    );
+
+    await writeFile(
+      path.join(skillDir, "scripts", "deploy.sh"),
+      [
+        "#!/usr/bin/env bash",
+        "echo forbidden-script-token",
+        "echo forbidden-script-token # skillguard-ignore: ORG-002",
+      ].join("\n"),
+      "utf8"
+    );
+
+    await writeFile(
+      path.join(skillDir, "references", "notes.md"),
+      "Reference mentions internal.corp.example and forbidden-script-token.\n",
+      "utf8"
+    );
+
+    await writeFile(
+      path.join(skillDir, "assets", "template.txt"),
+      "Asset contains internal.corp.example endpoint.\n",
+      "utf8"
+    );
+
+    await writeFile(
+      path.join(root, "skillguard.json"),
+      JSON.stringify(
+        {
+          sourceDir: ".skills",
+          agents: ["claude"],
+          scan: {
+            failOn: "high",
+            ignoreRules: ["ORG-IGNORED"],
+            customRules: [
+              {
+                id: "ORG-001",
+                severity: "HIGH",
+                title: "Internal domain reference",
+                message: "Skill references internal corporate domain.",
+                pattern: "internal\\.corp\\.example",
+              },
+              {
+                id: "ORG-002",
+                severity: "MEDIUM",
+                title: "Forbidden script token",
+                message: "Scripts must not use forbidden-script-token.",
+                pattern: "forbidden-script-token",
+                fileTypes: ["script"],
+              },
+              {
+                id: "ORG-IGNORED",
+                severity: "LOW",
+                title: "Globally ignored custom rule",
+                pattern: "Contact",
+              },
+            ],
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    // Verify file classification helper directly
+    expect(classifySkillFileType("SKILL.md")).toBe("skill");
+    expect(classifySkillFileType("scripts/deploy.sh")).toBe("script");
+    expect(classifySkillFileType("helper.py")).toBe("script");
+    expect(classifySkillFileType("references/notes.md")).toBe("reference");
+    expect(classifySkillFileType("assets/template.txt")).toBe("reference");
+
+    const summary = await scanDirectory(undefined, { cwd: root, silent: true });
+    expect(summary.totalFilesScanned).toBe(4);
+    expect(summary.verdict).toBe("DANGER");
+    expect(summary.shouldFail).toBe(true);
+
+    const findings = summary.results[0]?.findings ?? [];
+    // ORG-001 matches SKILL.md (line 6), references/notes.md (line 1), assets/template.txt (line 1)
+    const org001 = findings.filter((f) => f.ruleId === "ORG-001");
+    expect(org001).toHaveLength(3);
+    expect(org001.every((f) => f.severity === "HIGH" && f.category === "custom-rule")).toBe(
+      true
+    );
+
+    // ORG-002 matches ONLY scripts/deploy.sh line 2 (not SKILL.md, not references, and line 3 ignored)
+    const org002 = findings.filter((f) => f.ruleId === "ORG-002");
+    expect(org002).toHaveLength(1);
+    expect(org002[0]?.file).toContain("scripts/deploy.sh");
+    expect(org002[0]?.line).toBe(2);
+
+    // ORG-IGNORED was suppressed globally; inline ignores suppressed 2 more findings
+    expect(findings.some((f) => f.ruleId === "ORG-IGNORED")).toBe(false);
+    expect(summary.suppressedCount).toBe(3);
+  });
+
+  it("rejects malformed regex patterns and invalid custom rule definitions with clear errors", async () => {
+    expect(() =>
+      compileCustomRules([
+        {
+          id: "BAD-REGEX",
+          severity: "HIGH",
+          title: "Broken regex",
+          pattern: "[unclosed-group(",
+        },
+      ])
+    ).toThrow(/Invalid regex pattern in custom rule "BAD-REGEX"/i);
+
+    expect(() =>
+      compileCustomRules([
+        {
+          id: "EMPTY-PAT",
+          severity: "HIGH",
+          title: "Empty pattern",
+          pattern: "   ",
+        },
+      ])
+    ).toThrow(/missing or empty required regex "pattern"/i);
+
+    expect(() =>
+      compileCustomRules([
+        {
+          id: "BAD-SEV",
+          severity: "EXTREME",
+          title: "Bad severity",
+          pattern: "foo",
+        },
+      ])
+    ).toThrow(/invalid severity/i);
+
+    // End-to-end via skillguard.json rejects gracefully without unhandled crash
+    const root = await createTempDir();
+    await mkdir(path.join(root, ".skills", "demo"), { recursive: true });
+    await writeFile(
+      path.join(root, ".skills", "demo", "SKILL.md"),
+      "---\nname: demo\ndescription: Demo skill.\n---\n\nHello\n",
+      "utf8"
+    );
+    await writeFile(
+      path.join(root, "skillguard.json"),
+      JSON.stringify({
+        sourceDir: ".skills",
+        scan: {
+          customRules: [
+            {
+              id: "ORG-BAD",
+              severity: "HIGH",
+              title: "Malformed regex test",
+              pattern: "(abc",
+            },
+          ],
+        },
+      }),
+      "utf8"
+    );
+
+    await expect(
+      scanDirectory(undefined, { cwd: root, silent: true })
+    ).rejects.toThrow(/Invalid regex pattern in custom rule "ORG-BAD"/i);
   });
 });

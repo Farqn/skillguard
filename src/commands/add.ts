@@ -9,6 +9,14 @@ import {
 } from "../parser.js";
 import { loadConfig } from "../registry.js";
 import {
+  buildLockfileFromSkills,
+  LOCKFILE_FILENAME,
+  readLockfile,
+  upsertSkillsInLockfile,
+  writeLockfile,
+  type SkillLockSource,
+} from "../security/lockfile.js";
+import {
   parseSeverityThreshold,
   SEVERITY_RANK,
   type SecuritySeverity,
@@ -36,6 +44,7 @@ export interface AddOptions {
   overwrite?: boolean;
   dryRun?: boolean;
   sync?: boolean;
+  lock?: boolean;
   json?: boolean;
   silent?: boolean;
   /** Internal hook for deterministic cleanup tests */
@@ -58,6 +67,7 @@ export interface AddSummary {
   forced: boolean;
   blocked: boolean;
   shouldFail: boolean;
+  lockfileUpdated: boolean;
   installed: string[];
   audits: StagedSkillAudit[];
 }
@@ -211,6 +221,7 @@ export async function addSkills(
         forced: false,
         blocked: true,
         shouldFail: true,
+        lockfileUpdated: false,
         installed: [],
         audits,
       };
@@ -250,6 +261,7 @@ export async function addSkills(
     }
 
     const installed: string[] = [];
+    const installedDiscovered: DiscoveredSkill[] = [];
 
     if (!dryRun) {
       await ensureDir(destAbs);
@@ -263,6 +275,59 @@ export async function addSkills(
           force: true,
         });
         installed.push(candidate.name);
+        installedDiscovered.push({
+          name: candidate.name,
+          skillDir: targetSkillDir,
+          skillFile: path.join(targetSkillDir, SKILL_FILENAME),
+        });
+      }
+    }
+
+    let lockfileUpdated = false;
+    if (!dryRun && installedDiscovered.length > 0) {
+      const lockfileAbs = path.join(cwd, LOCKFILE_FILENAME);
+      const lockfileExists = await pathExists(lockfileAbs);
+
+      if (lockfileExists || options.lock) {
+        const now = new Date().toISOString();
+        const provenanceRef =
+          parsedSource.kind === "git"
+            ? (staged.resolvedRef ?? parsedSource.branch)
+            : undefined;
+        const sourceProvenance: SkillLockSource = {
+          spec: parsedSource.displayLabel,
+          ...(provenanceRef ? { ref: provenanceRef } : {}),
+          installedAt: now,
+        };
+
+        const sourceOverrides: Record<string, SkillLockSource> = {};
+        for (const item of installedDiscovered) {
+          sourceOverrides[item.name] = sourceProvenance;
+        }
+
+        const existingLockfile = lockfileExists
+          ? await readLockfile(lockfileAbs)
+          : null;
+
+        if (existingLockfile) {
+          const updatedLockfile = await upsertSkillsInLockfile(
+            existingLockfile,
+            installedDiscovered,
+            sourceOverrides,
+            now
+          );
+          await writeLockfile(lockfileAbs, updatedLockfile);
+        } else {
+          const allDestSkills = await discoverSkills(destAbs);
+          const { lockfile: createdLockfile } = await buildLockfileFromSkills(
+            allDestSkills.length > 0 ? allDestSkills : installedDiscovered,
+            null,
+            { now, sourceOverrides }
+          );
+          await writeLockfile(lockfileAbs, createdLockfile);
+        }
+
+        lockfileUpdated = true;
       }
     }
 
@@ -274,6 +339,7 @@ export async function addSkills(
       forced: hasBlockingFindings && force,
       blocked: false,
       shouldFail: false,
+      lockfileUpdated,
       installed,
       audits,
     };
@@ -394,6 +460,11 @@ function printAddSummary(summary: AddSummary): void {
     console.log(
       `${ICONS.success} Installed ${pc.bold(String(summary.installed.length))} skill${summary.installed.length === 1 ? "" : "s"} into ${pc.cyan(summary.destination)}: ${summary.installed.map((s) => pc.cyan(s)).join(", ")}`
     );
+    if (summary.lockfileUpdated) {
+      console.log(
+        `${ICONS.success} Updated ${pc.cyan(LOCKFILE_FILENAME)} with integrity hashes and provenance.`
+      );
+    }
     console.log(
       `${ICONS.note} ${pc.dim('Run "skillguard sync" to link installed skills across your coding agents.')}`
     );

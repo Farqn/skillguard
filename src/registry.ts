@@ -1,5 +1,9 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import {
+  parseCustomRuleConfigs,
+  type CustomSecurityRuleConfig,
+} from "./security/rules.js";
 
 export type AgentId =
   | "antigravity"
@@ -28,6 +32,7 @@ export interface ScanPolicyConfig {
   failOn?: "critical" | "high" | "medium" | "low";
   ignoreRules?: string[];
   ignorePaths?: string[];
+  customRules?: CustomSecurityRuleConfig[];
 }
 
 export interface BudgetPolicyConfig {
@@ -185,6 +190,10 @@ function parseScanPolicy(raw: unknown): ScanPolicyConfig | undefined {
     policy.ignorePaths = obj["ignorePaths"]
       .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
       .map((item) => normalizeRelativeDir(item.trim()));
+  }
+
+  if (obj["customRules"] !== undefined) {
+    policy.customRules = parseCustomRuleConfigs(obj["customRules"]);
   }
 
   return Object.keys(policy).length > 0 ? policy : undefined;

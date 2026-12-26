@@ -2,6 +2,7 @@ import pkg from "../../package.json";
 import type { ScanSummary } from "../commands/scan.js";
 import {
   ALL_SECURITY_RULE_INFO,
+  type CustomSecurityRuleConfig,
   type SecurityCategory,
   type SecurityFinding,
   type SecuritySeverity,
@@ -22,6 +23,7 @@ export interface SarifMessage {
 export interface SarifReportingDescriptor {
   id: string;
   shortDescription: SarifMessage;
+  fullDescription?: SarifMessage;
   defaultConfiguration: {
     level: SarifLevel;
   };
@@ -133,19 +135,53 @@ export function normalizeSarifUri(filePath: string): string {
     .replace(/^\/+/, "");
 }
 
-function buildRuleDescriptor(
-  finding: SecurityFinding
+function buildCustomRuleDescriptor(
+  rule: CustomSecurityRuleConfig
 ): SarifReportingDescriptor {
+  const shortText = rule.title;
+  const fullText = rule.message && rule.message !== rule.title ? rule.message : undefined;
+
+  return {
+    id: rule.id,
+    shortDescription: {
+      text: shortText,
+    },
+    ...(fullText ? { fullDescription: { text: fullText } } : {}),
+    defaultConfiguration: {
+      level: mapSeverityToSarifLevel(rule.severity),
+    },
+    properties: {
+      tags: ["security", "custom-rule"],
+      severity: rule.severity,
+      "security-severity": mapSeverityToSecurityScore(rule.severity),
+    },
+  };
+}
+
+function buildRuleDescriptor(
+  finding: SecurityFinding,
+  customRulesById: ReadonlyMap<string, CustomSecurityRuleConfig>
+): SarifReportingDescriptor {
+  const custom = customRulesById.get(finding.ruleId);
+  if (custom) {
+    return buildCustomRuleDescriptor(custom);
+  }
+
   const known = RULE_INFO_BY_ID.get(finding.ruleId);
   const severity = known?.severity ?? finding.severity;
   const category = known?.category ?? finding.category;
-  const description = known?.message ?? finding.message;
+  const shortText = finding.title ?? known?.message ?? finding.message;
+  const fullText =
+    finding.title && finding.message !== finding.title
+      ? finding.message
+      : undefined;
 
   return {
     id: finding.ruleId,
     shortDescription: {
-      text: description,
+      text: shortText,
     },
+    ...(fullText ? { fullDescription: { text: fullText } } : {}),
     defaultConfiguration: {
       level: mapSeverityToSarifLevel(severity),
     },
@@ -161,7 +197,13 @@ function buildRuleDescriptor(
  * Converts a ScanSummary (containing only active, non-suppressed findings)
  * into a GitHub Code Scanning-compatible SARIF 2.1.0 document.
  */
-export function generateSarifReport(summary: ScanSummary): SarifLog {
+export function generateSarifReport(
+  summary: ScanSummary,
+  customRules: readonly CustomSecurityRuleConfig[] = []
+): SarifLog {
+  const customRulesById = new Map<string, CustomSecurityRuleConfig>(
+    customRules.map((rule) => [rule.id, rule])
+  );
   const rules: SarifReportingDescriptor[] = [];
   const ruleIndexById = new Map<string, number>();
   const results: SarifResult[] = [];
@@ -172,7 +214,7 @@ export function generateSarifReport(summary: ScanSummary): SarifLog {
       if (ruleIndex === undefined) {
         ruleIndex = rules.length;
         ruleIndexById.set(finding.ruleId, ruleIndex);
-        rules.push(buildRuleDescriptor(finding));
+        rules.push(buildRuleDescriptor(finding, customRulesById));
       }
 
       const startLine = Math.max(1, Math.trunc(finding.line) || 1);
@@ -205,6 +247,13 @@ export function generateSarifReport(summary: ScanSummary): SarifLog {
           severity: finding.severity,
         },
       });
+    }
+  }
+
+  for (const customRule of customRules) {
+    if (!ruleIndexById.has(customRule.id)) {
+      ruleIndexById.set(customRule.id, rules.length);
+      rules.push(buildCustomRuleDescriptor(customRule));
     }
   }
 

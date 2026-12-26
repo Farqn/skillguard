@@ -15,9 +15,10 @@ Developers routinely switch between **Antigravity**, **Claude Code**, **Cursor**
 
 ## Features
 
-- **Safe Skill Installer (`add`):** Stages skills from GitHub (`owner/repo`, `owner/repo/path#branch`, full URLs) or local directories into an isolated temp directory, runs `scan`, `lint`, and `budget`, and blocks installation if security findings meet or exceed `--fail-on`—before touching `.skills/`.
+- **Safe Skill Installer (`add`):** Stages skills from GitHub (`owner/repo`, `owner/repo/path#branch`, full URLs) or local directories into an isolated temp directory, runs `scan`, `lint`, and `budget`, and blocks installation if security findings meet or exceed `--fail-on`—before touching `.skills/`. Supports `--lock` (and auto-updates an existing `skillguard.lock.json`) with source provenance.
+- **Supply-Chain Integrity Lockfile (`lock` & `verify`):** Generates a deterministic, Git-friendly `skillguard.lock.json` containing per-file and aggregate SHA-256 hashes (plus optional install provenance), and verifies skills on disk to catch tampered, added, deleted, untracked, or missing skills in CI.
 - **Existing Repo Migration (`import`):** Discovers unlinked skills scattered across `.claude/skills`, `.cursor/skills`, `.agent/skills`, `.agents/skills`, `.windsurf/skills`, and `.github/skills`, detects conflicts via content hashes, and consolidates them into `.skills/`.
-- **Security & Prompt Injection Scanner (`scan`):** Audits `SKILL.md`, `scripts/`, and `references/` for piped remote shell execution (`curl | sh`), destructive commands, reverse shells, obfuscated PowerShell, `.env`/SSH/AWS credential exfiltration, prompt injection & stealth concealment instructions, hidden zero-width/BiDi Trojan Source characters, and suspicious Base64 blobs—with `--fail-on` CI gates, `skillguard.json` ignore policies, inline `skillguard-ignore` directives, `--format <text|json|sarif>`, and `--output <file>` for GitHub Code Scanning.
+- **Security & Prompt Injection Scanner (`scan`):** Audits `SKILL.md`, `scripts/`, `references/`, and `assets/` for piped remote shell execution (`curl | sh`), destructive commands, reverse shells, obfuscated PowerShell, `.env`/SSH/AWS credential exfiltration, prompt injection & stealth concealment instructions, hidden zero-width/BiDi Trojan Source characters, suspicious Base64 blobs, and user-defined regex policies (`scan.customRules`)—with `--fail-on` CI gates, `skillguard.json` ignore policies, inline `skillguard-ignore` directives, `--format <text|json|sarif>`, and `--output <file>` for GitHub Code Scanning.
 - **Reusable GitHub Action (`action.yml`) & SARIF 2.1.0:** Drop `uses: Farqn/skillguard@main` into any workflow to run `scan`, `lint`, and `budget` in CI and upload SARIF 2.1.0 findings directly to GitHub Security / Code Scanning.
 - **Git Pre-commit Hook Manager (`hook`):** Installs a POSIX-compatible, marker-bounded pre-commit hook into `.git/hooks/pre-commit` without overwriting existing hooks, automatically auditing staged changes to `.skills/` or `SKILL.md`.
 - **Live Watch Mode (`watch`):** Recursively watches `.skills/` with debounced change detection and re-runs `scan`, `lint`, and `sync` on every save.
@@ -45,6 +46,10 @@ npx @farqn/skillguard import --dry-run
 
 # Audit skills for security risks and prompt injection
 npx @farqn/skillguard scan
+
+# Lock and verify cryptographic integrity hashes (skillguard.lock.json)
+npx @farqn/skillguard lock
+npx @farqn/skillguard verify
 
 # Scaffold a new spec-compliant skill (and default skillguard.json)
 npx @farqn/skillguard init pr-code-review --with-scripts
@@ -106,7 +111,18 @@ Running `skillguard init` creates a default `skillguard.json` in your project ro
   "scan": {
     "failOn": "high",
     "ignoreRules": ["SHELL_ELEVATED_PRIVILEGES"],
-    "ignorePaths": ["trusted-skill/scripts/deploy.sh"]
+    "ignorePaths": ["trusted-skill/scripts/deploy.sh"],
+    "customRules": [
+      {
+        "id": "ORG-001",
+        "severity": "HIGH",
+        "title": "Internal domain reference",
+        "message": "Skill references internal corporate domain.",
+        "pattern": "internal\\.corp\\.example",
+        "flags": "i",
+        "fileTypes": ["skill", "script", "reference"]
+      }
+    ]
   },
   "budget": {
     "maxMetadataTokens": 2000,
@@ -116,6 +132,15 @@ Running `skillguard init` creates a default `skillguard.json` in your project ro
 ```
 
 > Both `"sourceDir"` and `"source"` (as well as `"claude"` and `"claude-code"`) are accepted in `skillguard.json`.
+
+### Custom Security Rules (`scan.customRules`)
+
+Define organization-specific regex rules inside `skillguard.json` under `scan.customRules`:
+
+- **Required fields:** `id`, `severity` (`CRITICAL`, `HIGH`, `MEDIUM`, or `LOW`), `title`, and `pattern`.
+- **Optional fields:** `message` (defaults to `title`), `flags` (defaults to `"i"`), and `fileTypes` (defaults to `["skill", "script", "reference"]`).
+- **File categorization:** `SKILL.md` -> `"skill"`, files under `scripts/` or executable script extensions -> `"script"`, and other files (`references/`, `assets/`, etc.) -> `"reference"`.
+- Custom rules integrate automatically across text, JSON, and SARIF 2.1.0 outputs (including `runs[0].tool.driver.rules`) and support inline `skillguard-ignore: <ID>` comments and `scan.ignoreRules`.
 
 ### Inline Ignore Directives
 
@@ -204,7 +229,39 @@ npx @farqn/skillguard add ./local-skills --dry-run
 | `--overwrite` | Overwrite existing skills in the destination directory |
 | `--dry-run` | Stage, audit, and print report without writing any files |
 | `--sync` | Run `skillguard sync` immediately after installing |
+| `--lock` | Update `skillguard.lock.json` with installed skill hashes and provenance (also automatic if `skillguard.lock.json` already exists) |
 | `--json` | Output staging audit and install report as JSON |
+
+### `skillguard lock [dir]`
+
+Computes deterministic SHA-256 hashes for every file in each skill directory (skipping `.DS_Store` and `Thumbs.db`) and writes `skillguard.lock.json` (schema `version: 1`). Preserves existing `source` provenance and only updates `updatedAt` when a skill's integrity hash changes, ensuring zero diff on clean re-runs.
+
+```bash
+npx @farqn/skillguard lock
+npx @farqn/skillguard lock --check
+npx @farqn/skillguard lock .skills --lockfile skillguard.lock.json --json
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--lockfile <path>` | Override lockfile path (default: `skillguard.lock.json`) |
+| `--check` | Verify skills against the lockfile without writing (alias for `skillguard verify`) |
+| `--json` | Output lock summary as JSON |
+
+### `skillguard verify [dir]`
+
+Verifies skills on disk against `skillguard.lock.json` and classifies each skill as `OK`, `MODIFIED` (listing exact added, changed, or deleted files), `UNTRACKED`, or `MISSING`. Exits with code `0` only when all skills are `OK`, and exits with code `1` on any integrity drift or missing lockfile.
+
+```bash
+npx @farqn/skillguard verify
+npx @farqn/skillguard verify .skills --lockfile skillguard.lock.json
+npx @farqn/skillguard verify --json
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--lockfile <path>` | Override lockfile path (default: `skillguard.lock.json`) |
+| `--json` | Output verification report as JSON |
 
 ### `skillguard import`
 

@@ -4,7 +4,61 @@ export type SecurityCategory =
   | "dangerous-shell"
   | "credential-exfiltration"
   | "prompt-injection"
-  | "hidden-unicode-obfuscation";
+  | "hidden-unicode-obfuscation"
+  | "custom-rule";
+
+export type ScanFileType = "skill" | "script" | "reference";
+
+export const ALL_SCAN_FILE_TYPES: readonly ScanFileType[] = [
+  "skill",
+  "script",
+  "reference",
+] as const;
+
+const VALID_FILE_TYPES = new Set<string>(ALL_SCAN_FILE_TYPES);
+
+const EXECUTABLE_SCRIPT_EXTENSIONS = new Set([
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".ksh",
+  ".fish",
+  ".ps1",
+  ".psm1",
+  ".bat",
+  ".cmd",
+  ".py",
+  ".rb",
+  ".pl",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".mts",
+  ".cts",
+  ".php",
+  ".lua",
+]);
+
+export interface CustomSecurityRuleConfig {
+  id: string;
+  severity: SecuritySeverity;
+  title: string;
+  message?: string;
+  pattern: string;
+  flags?: string;
+  fileTypes?: ScanFileType[];
+}
+
+export interface CompiledCustomRule {
+  id: string;
+  severity: SecuritySeverity;
+  title: string;
+  message: string;
+  pattern: RegExp;
+  flags: string;
+  fileTypes: readonly ScanFileType[];
+}
 
 export const SEVERITY_ORDER: readonly SecuritySeverity[] = [
   "CRITICAL",
@@ -24,6 +78,7 @@ export interface SecurityFinding {
   ruleId: string;
   category: SecurityCategory;
   severity: SecuritySeverity;
+  title?: string;
   message: string;
   file: string;
   line: number;
@@ -233,6 +288,8 @@ export function formatLineSnippet(line: string): string {
 export interface ScanContentOptions {
   ignoreRules?: ReadonlySet<string> | readonly string[];
   suppressAll?: boolean;
+  customRules?: readonly (CustomSecurityRuleConfig | CompiledCustomRule)[];
+  fileType?: ScanFileType;
 }
 
 export interface ScanFileResult {
@@ -241,10 +298,208 @@ export interface ScanFileResult {
 }
 
 const INLINE_IGNORE_PATTERNS: readonly RegExp[] = [
-  /<!--\s*skillguard-ignore\s*:\s*([A-Za-z0-9_,\s*-]+?)\s*-->/gi,
-  /(?:^|[\s;])#\s*skillguard-ignore\s*:\s*([A-Za-z0-9_,\s*-]+)\s*$/gi,
-  /(?:^|[\s;])\/\/\s*skillguard-ignore\s*:\s*([A-Za-z0-9_,\s*-]+)\s*$/gi,
+  /<!--\s*skillguard-ignore\s*:\s*([A-Za-z0-9_.,\s*-]+?)\s*-->/gi,
+  /(?:^|[\s;])#\s*skillguard-ignore\s*:\s*([A-Za-z0-9_.,\s*-]+)\s*$/gi,
+  /(?:^|[\s;])\/\/\s*skillguard-ignore\s*:\s*([A-Za-z0-9_.,\s*-]+)\s*$/gi,
 ];
+
+/**
+ * Classifies a scanned skill file path into `"skill"`, `"script"`, or `"reference"`:
+ * - `SKILL.md` -> `"skill"`
+ * - Files under `scripts/` or with executable script extensions -> `"script"`
+ * - All other files (e.g. `references/`, `assets/`) -> `"reference"`
+ */
+export function classifySkillFileType(filePath: string): ScanFileType {
+  const normalized = filePath
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+/, "");
+  const segments = normalized.split("/").filter((s) => s.length > 0);
+  const basename = segments[segments.length - 1] ?? normalized;
+
+  if (basename === "SKILL.md") {
+    return "skill";
+  }
+
+  if (segments.includes("scripts")) {
+    return "script";
+  }
+
+  const dotIndex = basename.lastIndexOf(".");
+  if (dotIndex > 0) {
+    const ext = basename.slice(dotIndex).toLowerCase();
+    if (EXECUTABLE_SCRIPT_EXTENSIONS.has(ext)) {
+      return "script";
+    }
+  }
+
+  return "reference";
+}
+
+function isCompiledCustomRule(
+  rule: CustomSecurityRuleConfig | CompiledCustomRule
+): rule is CompiledCustomRule {
+  return rule.pattern instanceof RegExp;
+}
+
+/**
+ * Validates and compiles a single raw custom security rule object.
+ */
+export function compileCustomRule(
+  raw: unknown,
+  index = 0
+): CompiledCustomRule {
+  const label = `custom rule #${index + 1}`;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Invalid ${label}: expected a JSON object.`);
+  }
+
+  const obj = raw as Record<string, unknown>;
+
+  if (typeof obj["id"] !== "string" || obj["id"].trim().length === 0) {
+    throw new Error(
+      `Invalid ${label}: missing required non-empty string field "id".`
+    );
+  }
+  const id = obj["id"].trim();
+
+  if (typeof obj["severity"] !== "string") {
+    throw new Error(
+      `Invalid custom rule "${id}": missing required field "severity" (expected CRITICAL, HIGH, MEDIUM, or LOW).`
+    );
+  }
+  const sevUpper = obj["severity"].trim().toUpperCase();
+  if (
+    sevUpper !== "CRITICAL" &&
+    sevUpper !== "HIGH" &&
+    sevUpper !== "MEDIUM" &&
+    sevUpper !== "LOW"
+  ) {
+    throw new Error(
+      `Invalid custom rule "${id}": invalid severity "${obj["severity"]}". Expected CRITICAL, HIGH, MEDIUM, or LOW.`
+    );
+  }
+  const severity: SecuritySeverity = sevUpper;
+
+  if (typeof obj["title"] !== "string" || obj["title"].trim().length === 0) {
+    throw new Error(
+      `Invalid custom rule "${id}": missing required non-empty string field "title".`
+    );
+  }
+  const title = obj["title"].trim();
+
+  let message = title;
+  if (obj["message"] !== undefined) {
+    if (typeof obj["message"] !== "string") {
+      throw new Error(
+        `Invalid custom rule "${id}": field "message" must be a string.`
+      );
+    }
+    const trimmedMessage = obj["message"].trim();
+    if (trimmedMessage.length > 0) {
+      message = trimmedMessage;
+    }
+  }
+
+  if (
+    typeof obj["pattern"] !== "string" ||
+    obj["pattern"].trim().length === 0
+  ) {
+    throw new Error(
+      `Invalid custom rule "${id}": missing or empty required regex "pattern".`
+    );
+  }
+  const patternStr = obj["pattern"];
+
+  let flags = "i";
+  if (obj["flags"] !== undefined) {
+    if (typeof obj["flags"] !== "string") {
+      throw new Error(
+        `Invalid custom rule "${id}": field "flags" must be a string.`
+      );
+    }
+    flags = obj["flags"];
+  }
+
+  let fileTypes: ScanFileType[] = [...ALL_SCAN_FILE_TYPES];
+  if (obj["fileTypes"] !== undefined) {
+    if (!Array.isArray(obj["fileTypes"]) || obj["fileTypes"].length === 0) {
+      throw new Error(
+        `Invalid custom rule "${id}": field "fileTypes" must be a non-empty array of "skill", "script", or "reference".`
+      );
+    }
+    const parsedTypes: ScanFileType[] = [];
+    for (const entry of obj["fileTypes"]) {
+      if (typeof entry !== "string") {
+        throw new Error(
+          `Invalid custom rule "${id}": every entry in "fileTypes" must be a string ("skill", "script", or "reference").`
+        );
+      }
+      const lower = entry.trim().toLowerCase();
+      if (!VALID_FILE_TYPES.has(lower)) {
+        throw new Error(
+          `Invalid custom rule "${id}": unknown fileType "${entry}". Expected "skill", "script", or "reference".`
+        );
+      }
+      const typed = lower as ScanFileType;
+      if (!parsedTypes.includes(typed)) {
+        parsedTypes.push(typed);
+      }
+    }
+    fileTypes = parsedTypes;
+  }
+
+  let compiledPattern: RegExp;
+  try {
+    compiledPattern = new RegExp(patternStr, flags);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Invalid regex pattern in custom rule "${id}": ${reason}`
+    );
+  }
+
+  return {
+    id,
+    severity,
+    title,
+    message,
+    pattern: compiledPattern,
+    flags,
+    fileTypes,
+  };
+}
+
+/**
+ * Validates and compiles an array of custom security rules.
+ */
+export function compileCustomRules(rawRules: unknown): CompiledCustomRule[] {
+  if (!Array.isArray(rawRules)) {
+    throw new Error(
+      `Invalid "scan.customRules": expected an array of custom rule definitions.`
+    );
+  }
+  return rawRules.map((rule, index) => compileCustomRule(rule, index));
+}
+
+/**
+ * Validates raw custom rule definitions (including regex compilation) and returns
+ * normalized serializable rule config objects.
+ */
+export function parseCustomRuleConfigs(
+  rawRules: unknown
+): CustomSecurityRuleConfig[] {
+  const compiled = compileCustomRules(rawRules);
+  return compiled.map((rule) => ({
+    id: rule.id,
+    severity: rule.severity,
+    title: rule.title,
+    message: rule.message,
+    pattern: rule.pattern.source,
+    flags: rule.flags,
+    fileTypes: [...rule.fileTypes],
+  }));
+}
 
 /**
  * Extracts rule IDs listed in inline `skillguard-ignore:` directives on a line.
@@ -319,6 +574,20 @@ export function scanFileContentWithMeta(
     }
   }
   const suppressAll = Boolean(options.suppressAll);
+  const fileType = options.fileType ?? classifySkillFileType(relativeFile);
+
+  const activeCustomRules: CompiledCustomRule[] = [];
+  if (options.customRules && options.customRules.length > 0) {
+    for (let idx = 0; idx < options.customRules.length; idx++) {
+      const rule = options.customRules[idx]!;
+      const compiled = isCompiledCustomRule(rule)
+        ? rule
+        : compileCustomRule(rule, idx);
+      if (compiled.fileTypes.includes(fileType)) {
+        activeCustomRules.push(compiled);
+      }
+    }
+  }
 
   let firstSecretLine: number | null = null;
   let firstNetworkLine: number | null = null;
@@ -358,6 +627,24 @@ export function scanFileContentWithMeta(
         category: rule.category,
         severity: rule.severity,
         message: rule.message,
+        file: relativeFile,
+        line: lineNumber,
+        snippet: formatLineSnippet(line),
+      });
+    }
+
+    for (const customRule of activeCustomRules) {
+      customRule.pattern.lastIndex = 0;
+      if (!customRule.pattern.test(line)) {
+        continue;
+      }
+
+      rawFindings.push({
+        ruleId: customRule.id,
+        category: "custom-rule",
+        severity: customRule.severity,
+        title: customRule.title,
+        message: customRule.message,
         file: relativeFile,
         line: lineNumber,
         snippet: formatLineSnippet(line),

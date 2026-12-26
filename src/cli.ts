@@ -7,6 +7,7 @@ import { getHookStatus, installHook, uninstallHook } from "./commands/hook.js";
 import { importSkills } from "./commands/import.js";
 import { initSkill } from "./commands/init.js";
 import { lintDirectory } from "./commands/lint.js";
+import { lockSkills, verifySkills } from "./commands/lock.js";
 import { scanDirectory } from "./commands/scan.js";
 import { checkStatus } from "./commands/status.js";
 import { syncSkills } from "./commands/sync.js";
@@ -40,6 +41,7 @@ program
   .option("--overwrite", "Overwrite existing skill directories in the destination")
   .option("--dry-run", "Stage, audit, and print report without writing anything")
   .option("--sync", "Run skillguard sync immediately after installing")
+  .option("--lock", "Update skillguard.lock.json with installed skill hashes and provenance")
   .option("--json", "Output staging audit and install report as JSON")
   .action(
     async (
@@ -53,6 +55,7 @@ program
         overwrite?: boolean;
         dryRun?: boolean;
         sync?: boolean;
+        lock?: boolean;
         json?: boolean;
       }
     ) => {
@@ -65,6 +68,7 @@ program
         overwrite: opts.overwrite,
         dryRun: opts.dryRun,
         sync: opts.sync,
+        lock: opts.lock,
         json: opts.json,
       });
       if (summary.shouldFail) {
@@ -175,6 +179,54 @@ program
         json: opts.json,
       });
       if (summary.errorCount > 0) {
+        process.exitCode = 1;
+      }
+    }
+  );
+
+program
+  .command("lock")
+  .description(
+    "Generate or update cryptographic integrity lockfile (skillguard.lock.json)"
+  )
+  .argument("[dir]", "Directory containing skills (default: sourceDir from config or .skills)")
+  .option("--lockfile <path>", "Path to lockfile (default: skillguard.lock.json)")
+  .option("--check", "Verify skills against the lockfile without writing (alias for verify)")
+  .option("--json", "Output lock summary as JSON")
+  .action(
+    async (
+      dir: string | undefined,
+      opts: { lockfile?: string; check?: boolean; json?: boolean }
+    ) => {
+      const summary = await lockSkills(dir, {
+        lockfile: opts.lockfile,
+        check: opts.check,
+        json: opts.json,
+      });
+      if (summary.shouldFail) {
+        process.exitCode = 1;
+      }
+    }
+  );
+
+program
+  .command("verify")
+  .description(
+    "Verify skills on disk against the cryptographic integrity lockfile"
+  )
+  .argument("[dir]", "Directory containing skills (default: sourceDir from config or .skills)")
+  .option("--lockfile <path>", "Path to lockfile (default: skillguard.lock.json)")
+  .option("--json", "Output verification report as JSON")
+  .action(
+    async (
+      dir: string | undefined,
+      opts: { lockfile?: string; json?: boolean }
+    ) => {
+      const summary = await verifySkills(dir, {
+        lockfile: opts.lockfile,
+        json: opts.json,
+      });
+      if (summary.shouldFail) {
         process.exitCode = 1;
       }
     }
