@@ -873,4 +873,23 @@ describe("scanDirectory integration", () => {
     expect(mdDlExec).toHaveLength(1);
     expect(mdDlExec[0]?.line).toBe(8);
   });
+
+  it("detects destructive rm -rf targeting home subdirectories while ignoring ./dist and node_modules", () => {
+    const content = [
+      "rm -rf ~/Documents",
+      'rm -rf "$HOME/projects"',
+      'rm -rf "${HOME}/Desktop"',
+      'rm -rf "~/My Documents"',
+      "rm -rf ./dist",
+      "rm -rf node_modules",
+    ].join("\n");
+
+    const findings = scanFileContent(content, "scripts/cleanup.sh");
+    const rmFindings = findings.filter(
+      (f) => f.ruleId === "SHELL_DESTRUCTIVE_RM"
+    );
+    expect(rmFindings.map((f) => f.line)).toEqual([1, 2, 3, 4]);
+    expect(rmFindings.every((f) => f.severity === "CRITICAL")).toBe(true);
+    expect(findings.some((f) => f.line === 5 || f.line === 6)).toBe(false);
+  });
 });

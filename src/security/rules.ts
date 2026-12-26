@@ -130,7 +130,24 @@ export const LINE_SECURITY_RULES: readonly LineSecurityRule[] = [
     message:
       "Destructive recursive deletion targeting root, home directory, or wildcard paths.",
     pattern:
-      /\brm\s+(?:(?:--no-preserve-root|--recursive|--force|-[a-zA-Z]*[rf][a-zA-Z]*)\s+)+(?:--\s+)?["']?(?:\/\*?(?=["']?(?:[\s;|&]|$))|~(?:\/\*?)?(?=["']?(?:[\s;|&]|$))|\$(?:HOME|\{HOME\})(?:\/\*?)?(?=["']?(?:[\s;|&]|$))|\*(?=["']?(?:[\s;|&]|$)))/i,
+      /\brm\s+(?:(?:--no-preserve-root|--recursive|--force|-[a-zA-Z]*[rf][a-zA-Z]*)\s+)+(?:--\s+)?(?:"(?:\/\*?|(~|\$(?:HOME|\{HOME\}))(\/[^"\n;|&]*)?|\*)"|'(?:\/\*?|(~|\$(?:HOME|\{HOME\}))(\/[^'\n;|&]*)?|\*)'|(?:\/\*?|(~|\$(?:HOME|\{HOME\}))(\/[^\s;|&"']*)?|\*))(?=[\s;|&]|$)/i,
+    validate: (match) => {
+      const homeSubpath = match[2] ?? match[4] ?? match[6];
+      if (!homeSubpath) {
+        return true;
+      }
+      // Allow deleting a specific nested tool cache subdirectory (e.g. "$HOME/.cache/my-tool")
+      // while catching home subdirectories like ~/Documents, "$HOME/projects", and bulk cache wipes.
+      const normalized = homeSubpath.replace(/\/+$/, "");
+      if (
+        /^\/\.cache\/[^/*]+(?:\/[^/*]+)*$/i.test(normalized) &&
+        !normalized.includes("..") &&
+        !normalized.includes("*")
+      ) {
+        return false;
+      }
+      return true;
+    },
   },
   {
     id: "SHELL_REVERSE_SHELL",
