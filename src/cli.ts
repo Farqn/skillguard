@@ -1,6 +1,5 @@
 import { Command } from "commander";
 import pc from "picocolors";
-import pkg from "../package.json";
 import { addSkills } from "./commands/add.js";
 import { budgetDirectory } from "./commands/budget.js";
 import { runDoctor } from "./commands/doctor.js";
@@ -9,6 +8,7 @@ import { importSkills } from "./commands/import.js";
 import { initSkill } from "./commands/init.js";
 import { lintDirectory } from "./commands/lint.js";
 import { lockSkills, verifySkills } from "./commands/lock.js";
+import { createNewSkill } from "./commands/new.js";
 import { removeSkill } from "./commands/remove.js";
 import { scanDirectory } from "./commands/scan.js";
 import { checkStatus } from "./commands/status.js";
@@ -17,6 +17,7 @@ import { updateSkills } from "./commands/update.js";
 import { watchSkills } from "./commands/watch.js";
 import { ALL_AGENT_IDS } from "./registry.js";
 import { ICONS } from "./utils/icons.js";
+import { SKILLGUARD_VERSION } from "./version.js";
 
 const program = new Command();
 
@@ -25,7 +26,7 @@ program
   .description(
     "Manage, sync, lint, and audit AI coding agent skills (SKILL.md) across multiple coding agents."
   )
-  .version(pkg.version);
+  .version(SKILLGUARD_VERSION);
 
 program
   .command("add")
@@ -218,6 +219,44 @@ program
   );
 
 program
+  .command("new")
+  .description(
+    "Scaffold a new lint- and scan-clean skill inside the canonical skills directory"
+  )
+  .argument("<name>", "Skill name in strict lowercase kebab-case (1-64 chars, e.g. api-review)")
+  .option("--description <text>", "Custom description for SKILL.md frontmatter")
+  .option("--with-scripts", "Create a starter scripts/run.mjs helper template")
+  .option("--with-references", "Create a starter references/guide.md template")
+  .option("-d, --dest <dir>", "Override canonical skills directory (default: sourceDir from config or .skills)")
+  .option("--sync", "Run skillguard sync automatically after creating the skill")
+  .option("-f, --force", "Overwrite an existing skill folder")
+  .option("--json", "Output scaffold summary as JSON")
+  .action(
+    async (
+      name: string,
+      opts: {
+        description?: string;
+        withScripts?: boolean;
+        withReferences?: boolean;
+        dest?: string;
+        sync?: boolean;
+        force?: boolean;
+        json?: boolean;
+      }
+    ) => {
+      await createNewSkill(name, {
+        description: opts.description,
+        withScripts: opts.withScripts,
+        withReferences: opts.withReferences,
+        dest: opts.dest,
+        sync: opts.sync,
+        force: opts.force,
+        json: opts.json,
+      });
+    }
+  );
+
+program
   .command("init")
   .description("Scaffold a new spec-compliant SKILL.md skill and default config")
   .argument("<skill-name>", "Skill name in strict kebab-case (e.g. pr-code-review)")
@@ -356,7 +395,7 @@ program
   )
   .option(
     "-f, --format <format>",
-    "Output format: text, json, or sarif (default: text)"
+    "Output format: text, json, sarif, or markdown (default: text)"
   )
   .option(
     "-o, --output <file>",

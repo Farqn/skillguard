@@ -1,0 +1,158 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Farqn/skillguard/main/schemas/skillguard.schema.json",
+  "title": "skillguard Configuration",
+  "description": "Configuration schema for skillguard.json — manage, sync, lint, budget, and security-audit AI coding agent skills (SKILL.md).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON Schema URI for editor autocomplete and validation.",
+      "default": "https://raw.githubusercontent.com/Farqn/skillguard/main/schemas/skillguard.schema.json"
+    },
+    "sourceDir": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Canonical directory containing skill folders (each with a SKILL.md file).",
+      "default": ".skills"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Alias for sourceDir: canonical directory containing skill folders.",
+      "default": ".skills"
+    },
+    "agents": {
+      "type": "array",
+      "description": "Target AI coding agents to sync skills into.",
+      "uniqueItems": true,
+      "default": ["antigravity", "claude", "cursor", "codex"],
+      "items": {
+        "type": "string",
+        "enum": [
+          "antigravity",
+          "claude",
+          "claude-code",
+          "cursor",
+          "codex",
+          "windsurf",
+          "copilot"
+        ]
+      }
+    },
+    "mode": {
+      "type": "string",
+      "description": "How skills are synced into agent directories (Windows uses junctions in symlink mode with automatic copy fallback).",
+      "enum": ["symlink", "copy"],
+      "default": "symlink"
+    },
+    "includeOptionalDirs": {
+      "type": "boolean",
+      "description": "Also sync optional secondary agent directories (e.g. .agents/skills for Antigravity).",
+      "default": false
+    },
+    "scan": {
+      "type": "object",
+      "description": "Security and prompt-injection scanner policy settings.",
+      "additionalProperties": false,
+      "properties": {
+        "failOn": {
+          "type": "string",
+          "description": "Minimum finding severity that causes skillguard scan (and install/update gates) to fail with exit code 1.",
+          "enum": ["critical", "high", "medium", "low"],
+          "default": "high"
+        },
+        "ignoreRules": {
+          "type": "array",
+          "description": "List of security rule IDs (built-in or custom) to suppress globally across all scanned skills.",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "ignorePaths": {
+          "type": "array",
+          "description": "Relative file or directory paths (either workspace-relative or skill-relative, e.g. 'my-skill/scripts/deploy.sh') to exclude from security findings.",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "customRules": {
+          "type": "array",
+          "description": "User-defined organization regex security rules evaluated alongside built-in rules.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "severity", "title", "pattern"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Unique identifier for the custom rule (e.g. ORG-001)."
+              },
+              "severity": {
+                "type": "string",
+                "description": "Severity assigned when this custom rule matches.",
+                "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Short human-readable summary of the rule (used in SARIF descriptors and reports)."
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Detailed remediation or explanation message shown on matches (defaults to title)."
+              },
+              "pattern": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500,
+                "description": "JavaScript regular expression pattern evaluated line-by-line (max 500 characters)."
+              },
+              "flags": {
+                "type": "string",
+                "pattern": "^[gimsu]*$",
+                "description": "Regex flags to compile the pattern with (supported: g, i, m, s, u; defaults to 'i').",
+                "default": "i"
+              },
+              "fileTypes": {
+                "type": "array",
+                "description": "Categories of skill files this rule applies to (defaults to all three).",
+                "minItems": 1,
+                "uniqueItems": true,
+                "default": ["skill", "script", "reference"],
+                "items": {
+                  "type": "string",
+                  "enum": ["skill", "script", "reference"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "description": "Token budget thresholds enforced when running skillguard budget --strict or skillguard doctor --strict.",
+      "additionalProperties": false,
+      "properties": {
+        "maxMetadataTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Maximum allowed combined always-loaded metadata tokens across all skills."
+        },
+        "maxSkillTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Maximum allowed total tokens (metadata + body) for any single skill."
+        }
+      }
+    }
+  }
+}

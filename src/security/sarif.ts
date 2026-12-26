@@ -1,5 +1,5 @@
-import pkg from "../../package.json";
 import type { ScanSummary } from "../commands/scan.js";
+import { SKILLGUARD_VERSION } from "../version.js";
 import {
   ALL_SECURITY_RULE_INFO,
   type CustomSecurityRuleConfig,
@@ -265,7 +265,7 @@ export function generateSarifReport(
         tool: {
           driver: {
             name: "skillguard",
-            version: pkg.version,
+            version: SKILLGUARD_VERSION,
             informationUri: SKILLGUARD_INFORMATION_URI,
             rules,
           },

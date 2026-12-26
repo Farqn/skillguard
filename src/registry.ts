@@ -51,6 +51,8 @@ export interface SkillGuardConfig {
 
 export const DEFAULT_SOURCE_DIR = ".skills";
 export const CONFIG_FILENAME = "skillguard.json";
+export const CONFIG_SCHEMA_URL =
+  "https://raw.githubusercontent.com/Farqn/skillguard/main/schemas/skillguard.schema.json";
 
 export const AGENT_REGISTRY: Record<AgentId, AgentDefinition> = {
   antigravity: {
@@ -310,7 +312,8 @@ export async function writeDefaultConfig(
     }
   }
 
-  const config: SkillGuardConfig = {
+  const config: { $schema: string } & SkillGuardConfig = {
+    $schema: CONFIG_SCHEMA_URL,
     sourceDir: overrides.sourceDir ?? DEFAULT_CONFIG.sourceDir,
     agents: overrides.agents ?? [...DEFAULT_CONFIG.agents],
     mode: overrides.mode ?? DEFAULT_CONFIG.mode,

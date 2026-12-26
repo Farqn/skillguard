@@ -15,13 +15,14 @@ Developers routinely switch between **Antigravity**, **Claude Code**, **Cursor**
 
 ## Features
 
+- **Skill Scaffolder (`new`) & Workspace Init (`init`):** Quickly create lint- and scan-clean `SKILL.md` skills with optional starter `scripts/run.mjs` and `references/guide.md`, custom descriptions, `--sync`, and `skillguard.json` with built-in `$schema` editor autocomplete.
 - **Safe Skill Installer (`add`) & Upstream Updater (`update`):** Stages skills from GitHub (`owner/repo`, `owner/repo/path#branch`, full URLs) or local directories into an isolated temp directory, runs `scan`, `lint`, and `budget`, and blocks unsafe installs or compromised upstream updates if security findings meet or exceed `--fail-on`—before touching `.skills/`. Supports `--lock`, file-level diffs, atomic replacement, and provenance tracking in `skillguard.lock.json`.
 - **Clean Skill Remover (`remove` / `rm`):** Removes a skill from `.skills/`, safely cleans matching symlinks/junctions and exact synced copies across agent directories (preserving unrelated user files), and prunes its entry from `skillguard.lock.json`.
 - **Unified Workspace Health Check (`doctor`):** Runs a single fast diagnostic pass across Config, Security Scan, Spec Lint, Token Budget, Integrity Lockfile, Agent Sync Status, and Git Pre-commit Hook with scannable pass/warn/fail/info indicators.
 - **Supply-Chain Integrity Lockfile (`lock` & `verify`):** Generates a deterministic, Git-friendly `skillguard.lock.json` containing per-file and aggregate SHA-256 hashes (plus optional install provenance), and verifies skills on disk to catch tampered, added, deleted, untracked, or missing skills in CI.
 - **Existing Repo Migration (`import`):** Discovers unlinked skills scattered across `.claude/skills`, `.cursor/skills`, `.agent/skills`, `.agents/skills`, `.windsurf/skills`, and `.github/skills`, detects conflicts via content hashes, and consolidates them into `.skills/`.
-- **Security & Prompt Injection Scanner (`scan`):** Audits `SKILL.md`, `scripts/`, `references/`, and `assets/` for piped remote shell execution (`curl | sh`), destructive commands, reverse shells, obfuscated PowerShell, `.env`/SSH/AWS credential exfiltration, prompt injection & stealth concealment instructions, hidden zero-width/BiDi Trojan Source characters, suspicious Base64 blobs, and user-defined regex policies (`scan.customRules`)—with `--fail-on` CI gates, `skillguard.json` ignore policies, inline `skillguard-ignore` directives, `--format <text|json|sarif>`, and `--output <file>` for GitHub Code Scanning.
-- **Reusable GitHub Action (`action.yml`) & SARIF 2.1.0:** Drop `uses: Farqn/skillguard@main` into any workflow to run `scan`, `lint`, and `budget` in CI and upload SARIF 2.1.0 findings directly to GitHub Security / Code Scanning.
+- **Security & Prompt Injection Scanner (`scan`):** Audits `SKILL.md`, `scripts/`, `references/`, and `assets/` for piped remote shell execution (`curl | sh`), destructive commands, reverse shells, obfuscated PowerShell, `.env`/SSH/AWS credential exfiltration, prompt injection & stealth concealment instructions, hidden zero-width/BiDi Trojan Source characters, suspicious Base64 blobs, and user-defined regex policies (`scan.customRules`)—with `--fail-on` CI gates, `skillguard.json` ignore policies, inline `skillguard-ignore` directives, `--format <text|json|sarif|markdown>`, and `--output <file>` for GitHub Code Scanning and Step Summaries.
+- **Reusable GitHub Action (`action.yml`), SARIF 2.1.0 & Step Summaries:** Drop `uses: Farqn/skillguard@main` into any workflow to run `scan`, `lint`, `budget`, and `verify` in CI, publish a rich Markdown audit table to `$GITHUB_STEP_SUMMARY`, and upload SARIF 2.1.0 findings directly to GitHub Security / Code Scanning.
 - **Git Pre-commit Hook Manager (`hook`):** Installs a POSIX-compatible, marker-bounded pre-commit hook into `.git/hooks/pre-commit` without overwriting existing hooks, automatically auditing staged changes to `.skills/` or `SKILL.md`.
 - **Live Watch Mode (`watch`):** Recursively watches `.skills/` with debounced change detection and re-runs `scan`, `lint`, and `sync` on every save.
 - **Agent Skills Spec Linter & Auto-Fixer (`lint --fix`):** Validates YAML frontmatter, strict `kebab-case` naming, directory matching, description length, cross-agent key portability, line limits, and broken links—and automatically fixes safe formatting, line endings, trailing whitespace, and mismatched `name` fields (with optional `--dry-run`).
@@ -62,7 +63,10 @@ npx @farqn/skillguard scan
 npx @farqn/skillguard lock
 npx @farqn/skillguard verify
 
-# Scaffold a new spec-compliant skill (and default skillguard.json)
+# Scaffold a new lint- and scan-clean skill
+npx @farqn/skillguard new api-review --with-scripts --with-references --sync
+
+# Or initialize a skill along with a default skillguard.json
 npx @farqn/skillguard init pr-code-review --with-scripts
 
 # Validate and auto-fix spec compliance issues
@@ -111,10 +115,11 @@ skillguard status
 
 ## Configuration (`skillguard.json`)
 
-Running `skillguard init` creates a default `skillguard.json` in your project root. You can also add optional `scan` and `budget` policy controls:
+Running `skillguard init` creates a default `skillguard.json` in your project root with `"$schema"` pre-configured so editors like **VS Code**, **Cursor**, and **Antigravity** automatically provide autocomplete, hover docs, and inline validation (the schema is also shipped inside the npm package at `schemas/skillguard.schema.json`). You can also add optional `scan` and `budget` policy controls:
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/Farqn/skillguard/main/schemas/skillguard.schema.json",
   "sourceDir": ".skills",
   "agents": ["antigravity", "claude", "cursor", "codex"],
   "mode": "symlink",
@@ -199,6 +204,7 @@ jobs:
           verify: "true"
           lockfile: skillguard.lock.json
           sarif-file: skillguard.sarif
+          step-summary: "true"
           node-version: "20"
 
       - name: Upload SARIF to GitHub Code Scanning
@@ -217,6 +223,7 @@ jobs:
 | `verify` | `"false"` | When `"true"`, run `skillguard verify` against the integrity lockfile and fail on tamper or drift |
 | `lockfile` | `skillguard.lock.json` | Path to the integrity lockfile used when `verify` is `"true"` |
 | `sarif-file` | `""` | When non-empty, writes SARIF 2.1.0 output to this path and exposes it via `outputs.sarif-file` |
+| `step-summary` | `"true"` | When `"true"` and `$GITHUB_STEP_SUMMARY` is available, appends a Markdown scan summary table to the workflow summary UI |
 | `node-version` | `"20"` | Node.js version used to execute `skillguard` |
 
 ---
@@ -362,15 +369,16 @@ Scans every skill directory (`SKILL.md`, `scripts/`, and `references/`) against 
 npx @farqn/skillguard scan
 npx @farqn/skillguard scan examples
 npx @farqn/skillguard scan examples --fail-on medium --json
-npx @farqn/skillguard scan examples --format sarif
+npx @farqn/skillguard scan examples --format markdown
+npx @farqn/skillguard scan examples --format md --output audit-report.md
 npx @farqn/skillguard scan examples --format sarif --output skillguard.sarif
 ```
 
 | Option | Description |
 | :--- | :--- |
 | `--fail-on <severity>` | Fail with exit code `1` at or above `critical`, `high`, `medium`, or `low` (default: `high`) |
-| `-f, --format <format>` | Output format: `text`, `json`, or `sarif` (SARIF 2.1.0 for GitHub Code Scanning) |
-| `-o, --output <file>` | Write the scan report to a file (e.g. `skillguard.sarif`) |
+| `-f, --format <format>` | Output format: `text`, `json`, `sarif` (SARIF 2.1.0), or `markdown` (`md` shorthand) |
+| `-o, --output <file>` | Write the scan report to a file (e.g. `skillguard.sarif` or `audit-report.md`) |
 | `--json` | Output machine-readable JSON for CI/CD pipelines (alias for `--format json`) |
 
 Security rule categories:
@@ -443,6 +451,27 @@ npx @farqn/skillguard sync --copy
 | `--copy` | Copy skill directories instead of creating symlinks/junctions |
 | `--dry-run` | Preview sync actions without modifying the filesystem |
 | `--clean` | Remove stale synced links no longer present in the source directory |
+
+### `skillguard new <name>`
+
+Scaffolds a new lint- and scan-clean skill inside `<source>/<name>/SKILL.md` with valid Agent Skills YAML frontmatter (`name`, `description`, `license`, `metadata`) and structured instructional sections. Strictly enforces lowercase `kebab-case` naming (max 64 chars, no path traversal).
+
+```bash
+npx @farqn/skillguard new api-review
+npx @farqn/skillguard new api-review --description "Audit REST API endpoints for pagination, auth, and error handling."
+npx @farqn/skillguard new api-review --with-scripts --with-references --sync
+npx @farqn/skillguard new api-review --dest .skills --force --json
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--description <text>` | Custom description for `SKILL.md` frontmatter |
+| `--with-scripts` | Create a starter `scripts/run.mjs` template |
+| `--with-references` | Create a starter `references/guide.md` template |
+| `-d, --dest <dir>` | Override the canonical skills directory (default: `sourceDir` from config or `.skills`) |
+| `--sync` | Run `skillguard sync` automatically after creating the skill |
+| `-f, --force` | Overwrite an existing skill folder |
+| `--json` | Output scaffold summary as JSON |
 
 ### `skillguard init <skill-name>`
 

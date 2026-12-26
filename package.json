@@ -1,6 +1,6 @@
 {
   "name": "@farqn/skillguard",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Manage, sync, lint, and audit AI coding agent skills (SKILL.md) across Antigravity, Claude Code, Cursor, Codex, Windsurf, and GitHub Copilot.",
   "type": "module",
   "bin": {
@@ -16,8 +16,10 @@
   "homepage": "https://github.com/Farqn/skillguard#readme",
   "files": [
     "dist",
+    "schemas",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=18.0.0"

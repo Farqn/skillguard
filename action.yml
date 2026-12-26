@@ -35,6 +35,10 @@ inputs:
     description: "Optional output path for a SARIF 2.1.0 report (e.g. skillguard.sarif)"
     required: false
     default: ""
+  step-summary:
+    description: "Append a Markdown security scan summary to GitHub Actions Step Summary ($GITHUB_STEP_SUMMARY)"
+    required: false
+    default: "true"
   node-version:
     description: "Node.js version used to run skillguard"
     required: false
@@ -75,6 +79,7 @@ runs:
         TARGET_DIR: ${{ inputs.directory }}
         FAIL_ON: ${{ inputs.fail-on }}
         SARIF_FILE: ${{ inputs.sarif-file }}
+        STEP_SUMMARY: ${{ inputs.step-summary }}
       run: |
         set +e
         if [ -n "$SARIF_FILE" ]; then
@@ -86,6 +91,10 @@ runs:
         else
           node "$ACTION_PATH/dist/cli.js" scan "$TARGET_DIR" --fail-on "$FAIL_ON"
           SCAN_EXIT=$?
+        fi
+        if [ "$STEP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          node "$ACTION_PATH/dist/cli.js" scan "$TARGET_DIR" --fail-on "$FAIL_ON" --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+          printf '\n' >> "$GITHUB_STEP_SUMMARY" || true
         fi
         exit $SCAN_EXIT
 

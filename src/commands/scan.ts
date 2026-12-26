@@ -16,7 +16,7 @@ import { generateSarifReport } from "../security/sarif.js";
 import { ensureDir } from "../utils/fs.js";
 import { ICONS } from "../utils/icons.js";
 
-export type ScanOutputFormat = "text" | "json" | "sarif";
+export type ScanOutputFormat = "text" | "json" | "sarif" | "markdown";
 
 export type ScanVerdict = "SAFE" | "WARN" | "DANGER";
 
@@ -72,12 +72,16 @@ export function parseScanFormat(
     if (
       normalized === "text" ||
       normalized === "json" ||
-      normalized === "sarif"
+      normalized === "sarif" ||
+      normalized === "markdown"
     ) {
       return normalized;
     }
+    if (normalized === "md") {
+      return "markdown";
+    }
     throw new Error(
-      `Invalid --format value "${format}". Expected one of: text, json, sarif.`
+      `Invalid --format value "${format}". Expected one of: text, json, sarif, markdown.`
     );
   }
   return jsonFlag ? "json" : "text";
@@ -367,6 +371,8 @@ export async function scanDirectory(
       null,
       2
     );
+  } else if (format === "markdown") {
+    serializedReport = formatMarkdownScanReport(summary);
   }
 
   if (options.output) {
@@ -384,7 +390,9 @@ export async function scanDirectory(
           ? "SARIF 2.1.0"
           : format === "json"
             ? "JSON"
-            : "text";
+            : format === "markdown"
+              ? "Markdown"
+              : "text";
       const totalFindings =
         summary.counts.CRITICAL +
         summary.counts.HIGH +
@@ -403,6 +411,101 @@ export async function scanDirectory(
   }
 
   return summary;
+}
+
+function escapeMarkdownTableCell(value: string): string {
+  return value
+    .replace(/\r\n/g, " ")
+    .replace(/[\r\n]/g, " ")
+    .replace(/\|/g, "\\|")
+    .replace(/`/g, "\\`");
+}
+
+function formatMarkdownCodeCell(value: string): string {
+  const singleLine = value
+    .replace(/\r\n/g, " ")
+    .replace(/[\r\n]/g, " ")
+    .replace(/\|/g, "\\|");
+  const backtickRuns = singleLine.match(/`+/g);
+  const longestRun = backtickRuns
+    ? Math.max(...backtickRuns.map((run) => run.length))
+    : 0;
+  const fence = "`".repeat(longestRun + 1);
+  const needsPadding =
+    singleLine.startsWith("`") || singleLine.endsWith("`");
+  return needsPadding
+    ? `${fence} ${singleLine} ${fence}`
+    : `${fence}${singleLine}${fence}`;
+}
+
+export function formatMarkdownScanReport(summary: ScanSummary): string {
+  const totalFindings =
+    summary.counts.CRITICAL +
+    summary.counts.HIGH +
+    summary.counts.MEDIUM +
+    summary.counts.LOW;
+
+  const statusText = summary.shouldFail
+    ? `Failed (findings meet or exceed \`${summary.failOn.toLowerCase()}\`)`
+    : "Passed";
+
+  const lines: string[] = [
+    `## skillguard Security Scan — \`${summary.verdict}\``,
+    "",
+    `**Target:** ${formatMarkdownCodeCell(summary.directory)} · **Skills:** ${summary.totalSkills} · **Files:** ${summary.totalFilesScanned} · **Status:** ${statusText}`,
+    "",
+    "| Critical | High | Medium | Low | Total |",
+    "| ---: | ---: | ---: | ---: | ---: |",
+    `| ${summary.counts.CRITICAL} | ${summary.counts.HIGH} | ${summary.counts.MEDIUM} | ${summary.counts.LOW} | ${totalFindings} |`,
+  ];
+
+  if (summary.suppressedCount > 0) {
+    lines.push(
+      "",
+      `_${summary.suppressedCount} finding${summary.suppressedCount === 1 ? "" : "s"} suppressed via ignore rules._`
+    );
+  }
+
+  if (totalFindings === 0) {
+    lines.push(
+      "",
+      `> **SAFE** — No security findings detected across ${summary.totalSkills} skill${summary.totalSkills === 1 ? "" : "s"} (${summary.totalFilesScanned} file${summary.totalFilesScanned === 1 ? "" : "s"} scanned).`
+    );
+    return lines.join("\n");
+  }
+
+  const allFindings = summary.results.flatMap((result) => result.findings);
+  allFindings.sort((a, b) => {
+    const rankDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+    if (rankDiff !== 0) {
+      return rankDiff;
+    }
+    const fileDiff = a.file.localeCompare(b.file);
+    if (fileDiff !== 0) {
+      return fileDiff;
+    }
+    return a.line - b.line;
+  });
+
+  lines.push(
+    "",
+    "### Findings",
+    "",
+    "| Severity | Rule | File:Line | Message |",
+    "| :--- | :--- | :--- | :--- |"
+  );
+
+  for (const finding of allFindings) {
+    const sevCell = `**${finding.severity}**`;
+    const ruleCell = formatMarkdownCodeCell(finding.ruleId);
+    const locationCell = formatMarkdownCodeCell(
+      `${finding.file.replace(/\\/g, "/")}:${finding.line}`
+    );
+    const messageCell = escapeMarkdownTableCell(finding.message);
+    lines.push(`| ${sevCell} | ${ruleCell} | ${locationCell} | ${messageCell} |`);
+  }
+
+  return lines.join("\n");
 }
 
 function formatPlainScanSummary(summary: ScanSummary): string {

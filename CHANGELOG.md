@@ -5,10 +5,20 @@ All notable changes to `@farqn/skillguard` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-26
 
 ### Added
 
+- **Skill Scaffolder (`skillguard new <name>`):**
+  - Strictly validates skill names against Agent Skills naming rules (`^[a-z0-9]+(?:-[a-z0-9]+)*$`, max 64 chars, no path traversal).
+  - Generates a lint-clean, scan-clean `<source>/<name>/SKILL.md` with valid YAML frontmatter (`name`, `description`, `license`, `metadata`) and structured sections out of the box.
+  - Supports `--description <text>`, `--with-scripts` (`scripts/run.mjs`), `--with-references` (`references/guide.md`), `--dest <dir>`, `--sync`, `--force`, and `--json`.
+- **JSON Schema for `skillguard.json` (`schemas/skillguard.schema.json`):**
+  - Added a Draft-07 JSON Schema documenting `$schema`, `sourceDir`, `source`, `agents`, `mode`, `includeOptionalDirs`, `scan` (`failOn`, `ignoreRules`, `ignorePaths`, `customRules`), and `budget` (`maxMetadataTokens`, `maxSkillTokens`) for autocomplete and validation in VS Code, Cursor, and Antigravity.
+  - `skillguard init` now includes `"$schema"` in newly generated `skillguard.json` files, and `schemas/` ships inside the npm package.
+- **Markdown Security Report (`skillguard scan --format markdown` / `md`) & GitHub Actions Summary:**
+  - Added GitHub-Flavored Markdown output to `skillguard scan` with a verdict status header, severity counts table, cleanly escaped findings table (`Severity`, `Rule`, `File:Line`, `Message`), empty-state badge when zero findings are detected, and full `--output <file>` support.
+  - Updated `action.yml` with an optional `step-summary` input (default: `"true"`) that appends the Markdown audit report to `$GITHUB_STEP_SUMMARY`.
 - **Safe Upstream Updater (`skillguard update [skill]`):**
   - Reads `skillguard.lock.json` (or `--lockfile <path>`) to check recorded upstream `source.spec` provenance for one or all tracked skills, skipping untracked/local skills with a clear note.
   - Stages latest upstream revisions into an isolated temporary directory with path-traversal and escaping-symlink guards, diffs file-level SHA-256 hashes (`+ added`, `~ modified`, `- removed`), and skips writing when already `UP TO DATE`.
@@ -22,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Exits with code `1` on hard errors (critical/high scan findings, lint errors, `--strict` budget violations, or lockfile drift) unless `--no-fail` is passed; supports `--lockfile <path>` and `--json`.
 - **GitHub Action Lockfile Verification (`action.yml`):**
   - Added optional `verify` (default: `"false"`) and `lockfile` (default: `"skillguard.lock.json"`) inputs to run `skillguard verify` in CI and fail on tamper or drift.
+
+### Changed
+
+- **Pre-1.0 Release Hardening:**
+  - Centralized version metadata in `src/version.ts` so CLI `--version` and SARIF `tool.driver.version` stay automatically synced with `package.json`.
+  - Hardened `scan.customRules` regex validation to reject empty patterns, overly long patterns (> 500 chars), and unsupported or duplicate regex flags with clear user-facing error messages.
+  - Included `schemas/` and `CHANGELOG.md` in the published npm tarball (`package.json` `files`).
 
 ## [0.2.0] - 2026-04-01
 

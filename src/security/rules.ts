@@ -17,6 +17,16 @@ export const ALL_SCAN_FILE_TYPES: readonly ScanFileType[] = [
 
 const VALID_FILE_TYPES = new Set<string>(ALL_SCAN_FILE_TYPES);
 
+export const MAX_CUSTOM_RULE_PATTERN_LENGTH = 500;
+
+export const SUPPORTED_CUSTOM_RULE_FLAGS: ReadonlySet<string> = new Set([
+  "g",
+  "i",
+  "m",
+  "s",
+  "u",
+]);
+
 const EXECUTABLE_SCRIPT_EXTENSIONS = new Set([
   ".sh",
   ".bash",
@@ -410,6 +420,11 @@ export function compileCustomRule(
     );
   }
   const patternStr = obj["pattern"];
+  if (patternStr.length > MAX_CUSTOM_RULE_PATTERN_LENGTH) {
+    throw new Error(
+      `Invalid custom rule "${id}": regex "pattern" exceeds maximum length of ${MAX_CUSTOM_RULE_PATTERN_LENGTH} characters (got ${patternStr.length}).`
+    );
+  }
 
   let flags = "i";
   if (obj["flags"] !== undefined) {
@@ -417,6 +432,20 @@ export function compileCustomRule(
       throw new Error(
         `Invalid custom rule "${id}": field "flags" must be a string.`
       );
+    }
+    const seenFlags = new Set<string>();
+    for (const ch of obj["flags"]) {
+      if (!SUPPORTED_CUSTOM_RULE_FLAGS.has(ch)) {
+        throw new Error(
+          `Invalid custom rule "${id}": unsupported regex flag "${ch}" in flags "${obj["flags"]}". Supported flags: g, i, m, s, u.`
+        );
+      }
+      if (seenFlags.has(ch)) {
+        throw new Error(
+          `Invalid custom rule "${id}": duplicate regex flag "${ch}" in flags "${obj["flags"]}".`
+        );
+      }
+      seenFlags.add(ch);
     }
     flags = obj["flags"];
   }
