@@ -62,7 +62,15 @@ function shouldIgnoreEventPath(relPath?: string | null): boolean {
   }
   const normalized = relPath.replace(/\\/g, "/");
   const segments = normalized.split("/");
-  return segments.some((seg) => seg === ".git" || seg === "node_modules");
+  return segments.some((seg) => {
+    const lower = seg.toLowerCase();
+    return (
+      seg === ".git" ||
+      seg === "node_modules" ||
+      lower === ".ds_store" ||
+      lower === "thumbs.db"
+    );
+  });
 }
 
 async function collectSubdirectories(rootDir: string): Promise<string[]> {
@@ -233,7 +241,10 @@ export async function startWatch(
   };
 
   const flushDebouncedCycle = (): void => {
-    debounceTimer = null;
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
     if (closed) {
       return;
     }
@@ -256,7 +267,10 @@ export async function startWatch(
         activeCycle = null;
         if (pendingRerun && !closed) {
           pendingRerun = false;
-          flushDebouncedCycle();
+          // If a newer event already armed debounceTimer, let it coalesce instead of running twice
+          if (debounceTimer === null) {
+            flushDebouncedCycle();
+          }
         }
       }
     };
