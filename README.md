@@ -1,9 +1,13 @@
 # skillguard
 
 [![CI](https://github.com/Farqn/skillguard/actions/workflows/ci.yml/badge.svg)](https://github.com/Farqn/skillguard/actions/workflows/ci.yml)
-[![npm version](https://img.shields.io/npm/v/skillguard.svg)](https://www.npmjs.com/package/skillguard)
+[![npm version](https://img.shields.io/npm/v/@farqn/skillguard)](https://www.npmjs.com/package/@farqn/skillguard)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+
+<!-- Demo GIF (uncomment once assets/demo.gif is uploaded):
+![skillguard demo](https://raw.githubusercontent.com/Farqn/skillguard/main/assets/demo.gif)
+-->
 
 **Scan, lint, budget, sync, and monitor AI coding agent skills (`SKILL.md`) across every coding agent from a single source of truth.**
 
@@ -23,30 +27,42 @@ Developers routinely switch between **Antigravity**, **Claude Code**, **Cursor**
 
 ## Quick Start
 
-Run directly with `npx` (Node.js 18+ required):
+Node.js 18+ is required.
+
+### Zero-install with `npx`
+
+Run commands directly without installing globally:
 
 ```bash
-# 1. Scaffold a new spec-compliant skill (and default skillguard.json)
-npx skillguard init pr-code-review --with-scripts
+# Audit skills for security risks and prompt injection
+npx @farqn/skillguard scan
 
-# 2. Audit skills for security risks and prompt injection
-npx skillguard scan
+# Scaffold a new spec-compliant skill (and default skillguard.json)
+npx @farqn/skillguard init pr-code-review --with-scripts
 
-# 3. Validate and auto-fix spec compliance issues
-npx skillguard lint --fix
+# Validate and auto-fix spec compliance issues
+npx @farqn/skillguard lint --fix
 
-# 4. Audit context-window token cost
-npx skillguard budget
+# Audit context-window token cost
+npx @farqn/skillguard budget
 
-# 5. Sync skills to your configured coding agents and verify health
-npx skillguard sync
-npx skillguard status
+# Sync skills to your configured coding agents and verify health
+npx @farqn/skillguard sync
+npx @farqn/skillguard status
 ```
 
-Or install globally:
+### Global install
+
+Install once to expose the short `skillguard` binary on your `PATH`:
 
 ```bash
-npm install -g skillguard
+npm install -g @farqn/skillguard
+
+# Now run commands directly with the short binary
+skillguard scan
+skillguard lint --fix
+skillguard sync
+skillguard status
 ```
 
 ---
