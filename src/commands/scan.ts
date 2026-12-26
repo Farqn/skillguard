@@ -2,10 +2,10 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import pc from "picocolors";
 import { discoverSkills, type DiscoveredSkill } from "../parser.js";
-import { loadConfig } from "../registry.js";
+import { loadConfig, normalizeRelativeDir, type ScanPolicyConfig } from "../registry.js";
 import {
   parseSeverityThreshold,
-  scanFileContent,
+  scanFileContentWithMeta,
   SEVERITY_RANK,
   type SecurityFinding,
   type SecuritySeverity,
@@ -27,6 +27,7 @@ export interface SkillScanResult {
   filesScanned: number;
   verdict: ScanVerdict;
   counts: SeverityCounts;
+  suppressedCount: number;
   findings: SecurityFinding[];
 }
 
@@ -37,8 +38,14 @@ export interface ScanSummary {
   verdict: ScanVerdict;
   failOn: SecuritySeverity;
   shouldFail: boolean;
+  suppressedCount: number;
   counts: SeverityCounts;
   results: SkillScanResult[];
+}
+
+export interface ScanSkillOptions {
+  cwd?: string;
+  policy?: ScanPolicyConfig;
 }
 
 export interface ScanOptions {
@@ -155,14 +162,52 @@ async function collectSkillFiles(skill: DiscoveredSkill): Promise<string[]> {
   return files;
 }
 
+function isPathIgnored(
+  relativeFileFromCwd: string,
+  skillRelativeFile: string,
+  ignorePaths: readonly string[]
+): boolean {
+  if (ignorePaths.length === 0) {
+    return false;
+  }
+  const normCwd = normalizeRelativeDir(relativeFileFromCwd);
+  const normSkill = normalizeRelativeDir(skillRelativeFile);
+
+  for (const rawPattern of ignorePaths) {
+    const pattern = normalizeRelativeDir(rawPattern);
+    if (!pattern) {
+      continue;
+    }
+    if (
+      normSkill === pattern ||
+      normCwd === pattern ||
+      normSkill.startsWith(`${pattern}/`) ||
+      normCwd.startsWith(`${pattern}/`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function scanSkill(
   skill: DiscoveredSkill,
-  cwd: string = process.cwd()
+  cwdOrOptions: string | ScanSkillOptions = process.cwd()
 ): Promise<SkillScanResult> {
+  const cwd =
+    typeof cwdOrOptions === "string"
+      ? cwdOrOptions
+      : (cwdOrOptions.cwd ?? process.cwd());
+  const policy =
+    typeof cwdOrOptions === "string" ? undefined : cwdOrOptions.policy;
+  const ignoreRules = policy?.ignoreRules ?? [];
+  const ignorePaths = policy?.ignorePaths ?? [];
+
   const files = await collectSkillFiles(skill);
   const findings: SecurityFinding[] = [];
   const counts = createEmptyCounts();
   let filesScanned = 0;
+  let suppressedCount = 0;
 
   for (const filePath of files) {
     let buf: Buffer;
@@ -179,8 +224,23 @@ export async function scanSkill(
     filesScanned++;
     const content = buf.toString("utf8");
     const relativeFile = path.relative(cwd, filePath).replace(/\\/g, "/");
-    const fileFindings = scanFileContent(content, relativeFile);
+    const relInsideSkill = path
+      .relative(skill.skillDir, filePath)
+      .replace(/\\/g, "/");
+    const skillRelativeFile = `${skill.name}/${relInsideSkill}`;
+    const suppressAll = isPathIgnored(
+      relativeFile,
+      skillRelativeFile,
+      ignorePaths
+    );
 
+    const { findings: fileFindings, suppressedCount: fileSuppressed } =
+      scanFileContentWithMeta(content, relativeFile, {
+        ignoreRules,
+        suppressAll,
+      });
+
+    suppressedCount += fileSuppressed;
     for (const finding of fileFindings) {
       findings.push(finding);
       counts[finding.severity]++;
@@ -205,6 +265,7 @@ export async function scanSkill(
     filesScanned,
     verdict: classifyVerdict(counts),
     counts,
+    suppressedCount,
     findings,
   };
 }
@@ -215,7 +276,9 @@ export async function scanDirectory(
 ): Promise<ScanSummary> {
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const { config } = await loadConfig(cwd);
-  const failOn = parseSeverityThreshold(options.failOn ?? "high");
+  const failOn = parseSeverityThreshold(
+    options.failOn ?? config.scan?.failOn ?? "high"
+  );
 
   const targetDirRel = dirArg ?? config.sourceDir;
   const targetDirAbs = path.resolve(cwd, targetDirRel);
@@ -230,11 +293,13 @@ export async function scanDirectory(
   const results: SkillScanResult[] = [];
   const totals = createEmptyCounts();
   let totalFilesScanned = 0;
+  let totalSuppressed = 0;
 
   for (const item of discovered) {
-    const result = await scanSkill(item, cwd);
+    const result = await scanSkill(item, { cwd, policy: config.scan });
     results.push(result);
     totalFilesScanned += result.filesScanned;
+    totalSuppressed += result.suppressedCount;
     totals.CRITICAL += result.counts.CRITICAL;
     totals.HIGH += result.counts.HIGH;
     totals.MEDIUM += result.counts.MEDIUM;
@@ -253,6 +318,7 @@ export async function scanDirectory(
     verdict: classifyVerdict(totals),
     failOn,
     shouldFail,
+    suppressedCount: totalSuppressed,
     counts: totals,
     results,
   };
@@ -350,5 +416,10 @@ function printScanSummary(summary: ScanSummary): void {
   console.log(
     `${footerIcon} Verdict: ${formatVerdictBadge(summary.verdict)} ${pc.dim("·")} ${countParts.join(pc.dim(" · "))}${failNote}`
   );
+  if (summary.suppressedCount > 0) {
+    console.log(
+      `${ICONS.note} ${pc.dim(`${summary.suppressedCount} finding${summary.suppressedCount === 1 ? "" : "s"} suppressed via ignore rules`)}`
+    );
+  }
   console.log();
 }

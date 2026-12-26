@@ -1,7 +1,8 @@
 import path from "node:path";
 import pc from "picocolors";
 import { discoverSkills, parseSkillFile } from "../parser.js";
-import { loadConfig } from "../registry.js";
+import { loadConfig, type BudgetPolicyConfig } from "../registry.js";
+import { ICONS } from "../utils/icons.js";
 import {
   BUDGET_THRESHOLDS,
   classifyBudgetStatus,
@@ -13,7 +14,16 @@ import {
 export interface BudgetOptions {
   cwd?: string;
   json?: boolean;
+  strict?: boolean;
   silent?: boolean;
+}
+
+export interface BudgetViolation {
+  type: "maxMetadataTokens" | "maxSkillTokens";
+  skill?: string;
+  actual: number;
+  limit: number;
+  message: string;
 }
 
 export interface BudgetSummary {
@@ -25,6 +35,10 @@ export interface BudgetSummary {
     totalTokens: number;
     lines: number;
   };
+  policy?: BudgetPolicyConfig;
+  violations: BudgetViolation[];
+  exceeded: boolean;
+  shouldFail: boolean;
   skills: SkillBudgetReport[];
 }
 
@@ -169,10 +183,46 @@ export async function budgetDirectory(
     lines: skills.reduce((sum, s) => sum + s.lines, 0),
   };
 
+  const policy = config.budget;
+  const violations: BudgetViolation[] = [];
+
+  if (
+    policy?.maxMetadataTokens !== undefined &&
+    totals.metadataTokens > policy.maxMetadataTokens
+  ) {
+    violations.push({
+      type: "maxMetadataTokens",
+      actual: totals.metadataTokens,
+      limit: policy.maxMetadataTokens,
+      message: `Total metadata overhead (${formatNumber(totals.metadataTokens)} tokens) exceeds configured budget.maxMetadataTokens (${formatNumber(policy.maxMetadataTokens)}).`,
+    });
+  }
+
+  if (policy?.maxSkillTokens !== undefined) {
+    for (const skill of skills) {
+      if (skill.totalTokens > policy.maxSkillTokens) {
+        violations.push({
+          type: "maxSkillTokens",
+          skill: skill.folderName,
+          actual: skill.totalTokens,
+          limit: policy.maxSkillTokens,
+          message: `Skill "${skill.folderName}" (${formatNumber(skill.totalTokens)} tokens) exceeds configured budget.maxSkillTokens (${formatNumber(policy.maxSkillTokens)}).`,
+        });
+      }
+    }
+  }
+
+  const exceeded = violations.length > 0;
+  const shouldFail = Boolean(options.strict && exceeded);
+
   const summary: BudgetSummary = {
     directory: targetDirRel,
     totalSkills: skills.length,
     totals,
+    ...(policy ? { policy } : {}),
+    violations,
+    exceeded,
+    shouldFail,
     skills,
   };
 
@@ -197,6 +247,14 @@ export async function budgetDirectory(
           `Thresholds: OK (<= ${formatNumber(BUDGET_THRESHOLDS.totalHeavy)} tot / <= ${BUDGET_THRESHOLDS.metadataHeavy} meta) · HEAVY (> ${formatNumber(BUDGET_THRESHOLDS.totalHeavy)} tot or > ${BUDGET_THRESHOLDS.metadataHeavy} meta) · BLOATED (> ${formatNumber(BUDGET_THRESHOLDS.totalBloated)} tot or > ${BUDGET_THRESHOLDS.metadataBloated} meta)`
         )
       );
+      if (violations.length > 0) {
+        console.log();
+        for (const v of violations) {
+          const icon = options.strict ? ICONS.error : ICONS.warning;
+          const text = options.strict ? pc.red(v.message) : pc.yellow(v.message);
+          console.log(`${icon} ${text}`);
+        }
+      }
       console.log();
     }
   }

@@ -1,7 +1,9 @@
 import { Command } from "commander";
 import pc from "picocolors";
 import pkg from "../package.json";
+import { addSkills } from "./commands/add.js";
 import { budgetDirectory } from "./commands/budget.js";
+import { importSkills } from "./commands/import.js";
 import { initSkill } from "./commands/init.js";
 import { lintDirectory } from "./commands/lint.js";
 import { scanDirectory } from "./commands/scan.js";
@@ -18,6 +20,84 @@ program
     "Manage, sync, lint, and audit AI coding agent skills (SKILL.md) across multiple coding agents."
   )
   .version(pkg.version);
+
+program
+  .command("add")
+  .description(
+    "Safely stage, scan, lint, budget, and install skills from GitHub, Git URL, or local directory"
+  )
+  .argument("<source>", "GitHub repo (owner/repo), Git URL, or local directory path")
+  .option("--skill <name>", "Install only a specific skill from the source")
+  .option("--all", "Install all discovered skills from the source")
+  .option("-d, --dest <dir>", "Destination skills directory (default: sourceDir from config or .skills)")
+  .option(
+    "--fail-on <severity>",
+    "Block install if findings meet or exceed severity (critical, high, medium, low; default: high or config)"
+  )
+  .option("-f, --force", "Bypass the security gate even when blocking findings are detected")
+  .option("--overwrite", "Overwrite existing skill directories in the destination")
+  .option("--dry-run", "Stage, audit, and print report without writing anything")
+  .option("--sync", "Run skillguard sync immediately after installing")
+  .option("--json", "Output staging audit and install report as JSON")
+  .action(
+    async (
+      source: string,
+      opts: {
+        skill?: string;
+        all?: boolean;
+        dest?: string;
+        failOn?: string;
+        force?: boolean;
+        overwrite?: boolean;
+        dryRun?: boolean;
+        sync?: boolean;
+        json?: boolean;
+      }
+    ) => {
+      const summary = await addSkills(source, {
+        skill: opts.skill,
+        all: opts.all,
+        dest: opts.dest,
+        failOn: opts.failOn,
+        force: opts.force,
+        overwrite: opts.overwrite,
+        dryRun: opts.dryRun,
+        sync: opts.sync,
+        json: opts.json,
+      });
+      if (summary.shouldFail) {
+        process.exitCode = 1;
+      }
+    }
+  );
+
+program
+  .command("import")
+  .description(
+    "Migrate existing unlinked skills from agent directories into the canonical .skills/ source"
+  )
+  .option("-d, --dest <dir>", "Destination canonical skills directory (default: sourceDir from config or .skills)")
+  .option("--dry-run", "Preview import actions without writing to disk")
+  .option("--overwrite", "Overwrite existing skills or resolve multi-agent conflicts")
+  .option("--sync", "Run skillguard sync immediately after importing")
+  .option("--json", "Output import summary as JSON")
+  .action(
+    async (opts: {
+      dest?: string;
+      dryRun?: boolean;
+      overwrite?: boolean;
+      sync?: boolean;
+      json?: boolean;
+    }) => {
+      await importSkills({
+        dest: opts.dest,
+        dryRun: opts.dryRun,
+        overwrite: opts.overwrite,
+        sync: opts.sync,
+        json: opts.json,
+      });
+    }
+  );
 
 program
   .command("init")
@@ -106,8 +186,7 @@ program
   .argument("[dir]", "Directory containing skills (default: sourceDir from config or .skills)")
   .option(
     "--fail-on <severity>",
-    "Exit with code 1 if findings meet or exceed severity (critical, high, medium, low)",
-    "high"
+    "Exit with code 1 if findings meet or exceed severity (critical, high, medium, low; default: high or config)"
   )
   .option("--json", "Output security scan report as JSON")
   .action(
@@ -161,10 +240,22 @@ program
   .command("budget")
   .description("Estimate metadata and body token cost per skill")
   .argument("[dir]", "Directory containing skills (default: sourceDir from config or .skills)")
+  .option("--strict", "Exit with code 1 if configured budget thresholds in skillguard.json are exceeded")
   .option("--json", "Output token budget report as JSON")
-  .action(async (dir: string | undefined, opts: { json?: boolean }) => {
-    await budgetDirectory(dir, { json: opts.json });
-  });
+  .action(
+    async (
+      dir: string | undefined,
+      opts: { strict?: boolean; json?: boolean }
+    ) => {
+      const summary = await budgetDirectory(dir, {
+        strict: opts.strict,
+        json: opts.json,
+      });
+      if (summary.shouldFail) {
+        process.exitCode = 1;
+      }
+    }
+  );
 
 async function main(): Promise<void> {
   try {

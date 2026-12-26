@@ -15,7 +15,9 @@ Developers routinely switch between **Antigravity**, **Claude Code**, **Cursor**
 
 ## Features
 
-- **Security & Prompt Injection Scanner (`scan`):** Audits `SKILL.md`, `scripts/`, and `references/` for piped remote shell execution (`curl | sh`), destructive commands, reverse shells, obfuscated PowerShell, `.env`/SSH/AWS credential exfiltration, prompt injection & stealth concealment instructions, hidden zero-width/BiDi Trojan Source characters, and suspicious Base64 blobs—with `--fail-on` CI gates and `--json` output.
+- **Safe Skill Installer (`add`):** Stages skills from GitHub (`owner/repo`, `owner/repo/path#branch`, full URLs) or local directories into an isolated temp directory, runs `scan`, `lint`, and `budget`, and blocks installation if security findings meet or exceed `--fail-on`—before touching `.skills/`.
+- **Existing Repo Migration (`import`):** Discovers unlinked skills scattered across `.claude/skills`, `.cursor/skills`, `.agent/skills`, `.agents/skills`, `.windsurf/skills`, and `.github/skills`, detects conflicts via content hashes, and consolidates them into `.skills/`.
+- **Security & Prompt Injection Scanner (`scan`):** Audits `SKILL.md`, `scripts/`, and `references/` for piped remote shell execution (`curl | sh`), destructive commands, reverse shells, obfuscated PowerShell, `.env`/SSH/AWS credential exfiltration, prompt injection & stealth concealment instructions, hidden zero-width/BiDi Trojan Source characters, and suspicious Base64 blobs—with `--fail-on` CI gates, `skillguard.json` ignore policies, inline `skillguard-ignore` directives, and `--json` output.
 - **Agent Skills Spec Linter & Auto-Fixer (`lint --fix`):** Validates YAML frontmatter, strict `kebab-case` naming, directory matching, description length, cross-agent key portability, line limits, and broken links—and automatically fixes safe formatting, line endings, trailing whitespace, and mismatched `name` fields (with optional `--dry-run`).
 - **Sync Health Dashboard (`status`):** Compares canonical skills against every configured target agent directory and displays `Synced`, `Missing`, `Stale/Broken`, and color-coded `SYNCED` / `OUTDATED` / `NOT SYNCED` / `BROKEN` status in a clean table.
 - **Single Source of Truth (`sync`):** Store canonical skills in `.skills/` and link them across all coding agents using Windows junctions or POSIX relative symlinks, with automatic copy fallback, deduplication, `--copy`, `--dry-run`, and `--clean`.
@@ -32,6 +34,12 @@ Node.js 18+ is required.
 Run commands directly without installing globally:
 
 ```bash
+# Safely stage, scan, and install a skill from GitHub or a local folder
+npx @farqn/skillguard add owner/repo --dry-run
+
+# Migrate existing scattered agent skills into canonical .skills/
+npx @farqn/skillguard import --dry-run
+
 # Audit skills for security risks and prompt injection
 npx @farqn/skillguard scan
 
@@ -80,29 +88,91 @@ skillguard status
 
 ## Configuration (`skillguard.json`)
 
-Running `skillguard init` creates a default `skillguard.json` in your project root:
+Running `skillguard init` creates a default `skillguard.json` in your project root. You can also add optional `scan` and `budget` policy controls:
 
 ```json
 {
   "sourceDir": ".skills",
   "agents": ["antigravity", "claude", "cursor", "codex"],
   "mode": "symlink",
-  "includeOptionalDirs": false
+  "includeOptionalDirs": false,
+  "scan": {
+    "failOn": "high",
+    "ignoreRules": ["SHELL_ELEVATED_PRIVILEGES"],
+    "ignorePaths": ["trusted-skill/scripts/deploy.sh"]
+  },
+  "budget": {
+    "maxMetadataTokens": 2000,
+    "maxSkillTokens": 5000
+  }
 }
 ```
+
+> Both `"sourceDir"` and `"source"` (as well as `"claude"` and `"claude-code"`) are accepted in `skillguard.json`.
+
+### Inline Ignore Directives
+
+Suppress verified false positives on a specific line (or the line immediately above it) without disabling the rule globally:
+
+- **Markdown / HTML (`SKILL.md`):** `<!-- skillguard-ignore: RULE_ID -->`
+- **Shell / Python scripts:** `# skillguard-ignore: RULE_ID`
+- **JS / TS scripts:** `// skillguard-ignore: RULE_ID`
+
+Suppressed findings are reported cleanly in the scan summary (e.g., `i 1 finding suppressed via ignore rules`).
 
 ---
 
 ## Command Reference
+
+### `skillguard add <source>`
+
+Safely installs skills from a GitHub repository (`owner/repo`, `owner/repo/path/to/skill#branch`, full GitHub URLs) or a local directory. Skills are staged in an isolated temporary directory, checked for path traversal and escaping symlinks, and audited with `scan`, `lint`, and `budget` before anything is written to `.skills/`.
+
+```bash
+npx @farqn/skillguard add owner/repo
+npx @farqn/skillguard add owner/repo/skills/pr-review#main --sync
+npx @farqn/skillguard add https://github.com/owner/repo/tree/main/skills --skill pr-review
+npx @farqn/skillguard add ./local-skills --dry-run
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--skill <name>` | Install only a specific skill from the source |
+| `--all` | Install all discovered skills from the source |
+| `-d, --dest <dir>` | Override destination directory (default: `sourceDir` from config or `.skills`) |
+| `--fail-on <severity>` | Block install at or above `critical`, `high`, `medium`, or `low` (default: `high` or `skillguard.json`) |
+| `-f, --force` | Bypass the security gate even when blocking findings are detected (prints a loud warning) |
+| `--overwrite` | Overwrite existing skills in the destination directory |
+| `--dry-run` | Stage, audit, and print report without writing any files |
+| `--sync` | Run `skillguard sync` immediately after installing |
+| `--json` | Output staging audit and install report as JSON |
+
+### `skillguard import`
+
+Migrates existing unlinked skills from all supported coding agent directories (`.claude/skills`, `.cursor/skills`, `.agent/skills`, `.agents/skills`, `.windsurf/skills`, `.github/skills`) into your canonical `.skills/` directory. Automatically skips symlinks/junctions already pointing into `.skills/` and detects content conflicts via SHA-256 hashing.
+
+```bash
+npx @farqn/skillguard import --dry-run
+npx @farqn/skillguard import --sync
+npx @farqn/skillguard import --overwrite
+```
+
+| Option | Description |
+| :--- | :--- |
+| `-d, --dest <dir>` | Override destination canonical directory (default: `.skills`) |
+| `--dry-run` | Preview import actions (`WOULD IMPORT`, `SKIPPED (EXISTS)`, `CONFLICT`) without writing |
+| `--overwrite` | Overwrite existing skills in `.skills/` or resolve multi-agent conflicts |
+| `--sync` | Run `skillguard sync` immediately after importing |
+| `--json` | Output import summary as JSON |
 
 ### `skillguard scan [dir]`
 
 Scans every skill directory (`SKILL.md`, `scripts/`, and `references/`) against categorized static security rules (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`) and exits with code `1` when findings meet or exceed the `--fail-on` threshold.
 
 ```bash
-skillguard scan
-skillguard scan examples
-skillguard scan examples --fail-on medium --json
+npx @farqn/skillguard scan
+npx @farqn/skillguard scan examples
+npx @farqn/skillguard scan examples --fail-on medium --json
 ```
 
 | Option | Description |
@@ -121,10 +191,10 @@ Security rule categories:
 Audits `SKILL.md` files against the open Agent Skills specification, exits with code `1` on errors, and can automatically repair safe formatting and metadata issues with `--fix`.
 
 ```bash
-skillguard lint
-skillguard lint --fix
-skillguard lint --fix --dry-run
-skillguard lint examples --json
+npx @farqn/skillguard lint
+npx @farqn/skillguard lint --fix
+npx @farqn/skillguard lint --fix --dry-run
+npx @farqn/skillguard lint examples --json
 ```
 
 | Option | Description |
@@ -148,9 +218,9 @@ Checks performed:
 Displays a sync health dashboard comparing canonical skills in your source directory against every configured target coding agent directory.
 
 ```bash
-skillguard status
-skillguard status --source examples --all
-skillguard status --agents claude,cursor --json
+npx @farqn/skillguard status
+npx @farqn/skillguard status --source examples --all
+npx @farqn/skillguard status --agents claude,cursor --json
 ```
 
 | Option | Description |
@@ -166,9 +236,9 @@ skillguard status --agents claude,cursor --json
 Syncs all skills from your canonical source directory to target agent directories.
 
 ```bash
-skillguard sync --agents antigravity,claude,cursor,codex --clean
-skillguard sync --all --dry-run
-skillguard sync --copy
+npx @farqn/skillguard sync --agents antigravity,claude,cursor,codex --clean
+npx @farqn/skillguard sync --all --dry-run
+npx @farqn/skillguard sync --copy
 ```
 
 | Option | Description |
@@ -186,7 +256,7 @@ skillguard sync --copy
 Scaffolds a new spec-compliant skill at `.skills/<skill-name>/SKILL.md` and creates `skillguard.json` if missing.
 
 ```bash
-skillguard init api-design --with-scripts
+npx @farqn/skillguard init api-design --with-scripts
 ```
 
 | Option | Description |
@@ -197,12 +267,18 @@ skillguard init api-design --with-scripts
 
 ### `skillguard budget [dir]`
 
-Measures always-loaded metadata token overhead and full-body token cost per skill using a fast offline heuristic tokenizer.
+Measures always-loaded metadata token overhead and full-body token cost per skill using a fast offline heuristic tokenizer. Reads optional `budget.maxMetadataTokens` and `budget.maxSkillTokens` thresholds from `skillguard.json`.
 
 ```bash
-skillguard budget
-skillguard budget examples --json
+npx @farqn/skillguard budget
+npx @farqn/skillguard budget examples --strict
+npx @farqn/skillguard budget examples --json
 ```
+
+| Option | Description |
+| :--- | :--- |
+| `--strict` | Exit with code `1` if configured `budget.maxMetadataTokens` or `budget.maxSkillTokens` thresholds are exceeded |
+| `--json` | Output token budget report as JSON |
 
 ---
 

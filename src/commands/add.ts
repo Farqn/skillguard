@@ -1,0 +1,402 @@
+import { cp, readdir, stat } from "node:fs/promises";
+import path from "node:path";
+import pc from "picocolors";
+import {
+  discoverSkills,
+  parseSkillFile,
+  SKILL_FILENAME,
+  type DiscoveredSkill,
+} from "../parser.js";
+import { loadConfig } from "../registry.js";
+import {
+  parseSeverityThreshold,
+  SEVERITY_RANK,
+  type SecuritySeverity,
+} from "../security/rules.js";
+import { ensureDir, pathExists, removeEntry } from "../utils/fs.js";
+import {
+  parseSkillSource,
+  stageSourceToTemp,
+  validateNoEscapingSymlinks,
+  validateSkillNameSafe,
+} from "../utils/fetch-source.js";
+import { ICONS } from "../utils/icons.js";
+import { estimateSkillBudget, type SkillBudgetReport } from "../utils/tokens.js";
+import { lintSkill, type SkillLintResult } from "./lint.js";
+import { scanSkill, type SkillScanResult } from "./scan.js";
+import { syncSkills } from "./sync.js";
+
+export interface AddOptions {
+  cwd?: string;
+  skill?: string;
+  all?: boolean;
+  dest?: string;
+  failOn?: string;
+  force?: boolean;
+  overwrite?: boolean;
+  dryRun?: boolean;
+  sync?: boolean;
+  json?: boolean;
+  silent?: boolean;
+  /** Internal hook for deterministic cleanup tests */
+  onTempDirCreated?: (tempDir: string) => void;
+}
+
+export interface StagedSkillAudit {
+  skill: string;
+  scan: SkillScanResult;
+  lint: SkillLintResult;
+  budget: SkillBudgetReport;
+  blockedByScan: boolean;
+}
+
+export interface AddSummary {
+  source: string;
+  destination: string;
+  failOn: SecuritySeverity;
+  dryRun: boolean;
+  forced: boolean;
+  blocked: boolean;
+  shouldFail: boolean;
+  installed: string[];
+  audits: StagedSkillAudit[];
+}
+
+async function discoverStagedSkillsRecursive(
+  rootDir: string,
+  maxDepth = 3
+): Promise<DiscoveredSkill[]> {
+  // Prefer direct discovery first (single skill or immediate child skill folders)
+  const direct = await discoverSkills(rootDir);
+  if (direct.length > 0) {
+    return direct;
+  }
+
+  const found: DiscoveredSkill[] = [];
+
+  async function walk(currentDir: string, depth: number): Promise<void> {
+    if (depth > maxDepth) {
+      return;
+    }
+    let entries;
+    try {
+      entries = await readdir(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (entry.name === ".git" || entry.name === "node_modules") {
+        continue;
+      }
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const childDir = path.join(currentDir, entry.name);
+      const skillFile = path.join(childDir, SKILL_FILENAME);
+      try {
+        const fileStat = await stat(skillFile);
+        if (fileStat.isFile()) {
+          found.push({
+            name: entry.name,
+            skillDir: childDir,
+            skillFile,
+          });
+          continue;
+        }
+      } catch {
+        // Not a skill folder, keep descending
+      }
+      await walk(childDir, depth + 1);
+    }
+  }
+
+  await walk(rootDir, 1);
+  found.sort((a, b) => a.name.localeCompare(b.name));
+  return found;
+}
+
+export async function addSkills(
+  source: string,
+  options: AddOptions = {}
+): Promise<AddSummary> {
+  const cwd = path.resolve(options.cwd ?? process.cwd());
+  const { config } = await loadConfig(cwd);
+  const destRel = options.dest ?? config.sourceDir;
+  const destAbs = path.resolve(cwd, destRel);
+  const failOn = parseSeverityThreshold(
+    options.failOn ?? config.scan?.failOn ?? "high"
+  );
+  const dryRun = Boolean(options.dryRun);
+  const force = Boolean(options.force);
+  const overwrite = Boolean(options.overwrite);
+
+  if (options.skill !== undefined) {
+    validateSkillNameSafe(options.skill);
+  }
+
+  const parsedSource = await parseSkillSource(source, cwd);
+  const staged = await stageSourceToTemp(parsedSource);
+
+  if (options.onTempDirCreated) {
+    options.onTempDirCreated(staged.tempRoot);
+  }
+
+  try {
+    const discovered = await discoverStagedSkillsRecursive(
+      staged.stagedTargetDir
+    );
+
+    if (discovered.length === 0) {
+      throw new Error(
+        `No skills (folders containing ${SKILL_FILENAME}) found in "${source}".`
+      );
+    }
+
+    let selected: DiscoveredSkill[];
+    if (options.skill) {
+      const match = discovered.find((s) => s.name === options.skill);
+      if (!match) {
+        const available = discovered.map((s) => s.name).join(", ");
+        throw new Error(
+          `Skill "${options.skill}" not found in "${source}". Available skills: ${available}`
+        );
+      }
+      selected = [match];
+    } else {
+      selected = discovered;
+    }
+
+    // Path traversal and escaping symlink guard on every candidate
+    for (const candidate of selected) {
+      validateSkillNameSafe(candidate.name);
+      await validateNoEscapingSymlinks(candidate.skillDir);
+    }
+
+    // Audit staged skills with scan, lint, and budget engines
+    const thresholdRank = SEVERITY_RANK[failOn];
+    const audits: StagedSkillAudit[] = [];
+
+    for (const candidate of selected) {
+      const scan = await scanSkill(candidate, {
+        cwd: staged.tempRoot,
+        policy: config.scan,
+      });
+      const parsedSkill = await parseSkillFile(candidate.skillFile);
+      const lint = await lintSkill(parsedSkill, staged.tempRoot);
+      const budget = estimateSkillBudget(parsedSkill);
+
+      const blockedByScan = scan.findings.some(
+        (f) => SEVERITY_RANK[f.severity] >= thresholdRank
+      );
+
+      audits.push({
+        skill: candidate.name,
+        scan,
+        lint,
+        budget,
+        blockedByScan,
+      });
+    }
+
+    const hasBlockingFindings = audits.some((a) => a.blockedByScan);
+    const blocked = hasBlockingFindings && !force;
+
+    if (blocked) {
+      const summary: AddSummary = {
+        source: parsedSource.displayLabel,
+        destination: destRel,
+        failOn,
+        dryRun,
+        forced: false,
+        blocked: true,
+        shouldFail: true,
+        installed: [],
+        audits,
+      };
+
+      if (!options.silent) {
+        if (options.json) {
+          console.log(JSON.stringify(summary, null, 2));
+        } else {
+          printAddSummary(summary);
+        }
+      }
+
+      return summary;
+    }
+
+    // Verify destination conflicts before writing anything (unless --dry-run)
+    if (!dryRun) {
+      for (const candidate of selected) {
+        const targetSkillDir = path.resolve(destAbs, candidate.name);
+        const relCheck = path.relative(destAbs, targetSkillDir);
+        if (
+          !relCheck ||
+          relCheck.startsWith("..") ||
+          path.isAbsolute(relCheck)
+        ) {
+          throw new Error(
+            `Security violation: destination path for "${candidate.name}" escapes "${destRel}".`
+          );
+        }
+
+        if ((await pathExists(targetSkillDir)) && !overwrite) {
+          throw new Error(
+            `Skill "${candidate.name}" already exists in "${destRel}". Pass --overwrite to replace it.`
+          );
+        }
+      }
+    }
+
+    const installed: string[] = [];
+
+    if (!dryRun) {
+      await ensureDir(destAbs);
+      for (const candidate of selected) {
+        const targetSkillDir = path.join(destAbs, candidate.name);
+        if (await pathExists(targetSkillDir)) {
+          await removeEntry(targetSkillDir);
+        }
+        await cp(candidate.skillDir, targetSkillDir, {
+          recursive: true,
+          force: true,
+        });
+        installed.push(candidate.name);
+      }
+    }
+
+    const summary: AddSummary = {
+      source: parsedSource.displayLabel,
+      destination: destRel,
+      failOn,
+      dryRun,
+      forced: hasBlockingFindings && force,
+      blocked: false,
+      shouldFail: false,
+      installed,
+      audits,
+    };
+
+    if (!options.silent) {
+      if (options.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        printAddSummary(summary);
+      }
+    }
+
+    if (options.sync && !dryRun && installed.length > 0) {
+      await syncSkills({
+        cwd,
+        source: destRel,
+        silent: Boolean(options.silent || options.json),
+      });
+    }
+
+    return summary;
+  } finally {
+    await staged.cleanup();
+  }
+}
+
+function formatScanBadge(verdict: SkillScanResult["verdict"]): string {
+  switch (verdict) {
+    case "SAFE":
+      return pc.bgGreen(pc.black(" SAFE "));
+    case "WARN":
+      return pc.bgYellow(pc.black(" WARN "));
+    case "DANGER":
+      return pc.bgRed(pc.white(" DANGER "));
+  }
+}
+
+function formatLintBadge(status: SkillLintResult["status"]): string {
+  switch (status) {
+    case "pass":
+      return pc.green("lint:pass");
+    case "warn":
+      return pc.yellow("lint:warn");
+    case "fail":
+      return pc.red("lint:fail");
+  }
+}
+
+function printAddSummary(summary: AddSummary): void {
+  const dryRunBadge = summary.dryRun
+    ? ` ${pc.bgYellow(pc.black(" DRY RUN "))}`
+    : "";
+
+  console.log();
+  console.log(
+    `${pc.bold("skillguard add")} ${pc.dim("·")} staging ${pc.cyan(summary.source)} ${pc.dim(`(${summary.audits.length} skill${summary.audits.length === 1 ? "" : "s"})`)}${dryRunBadge}`
+  );
+  console.log();
+
+  for (const audit of summary.audits) {
+    const scanBadge = formatScanBadge(audit.scan.verdict);
+    const lintBadge = formatLintBadge(audit.lint.status);
+    const budgetText = pc.dim(
+      `${audit.budget.totalTokens} tok (${audit.budget.metadataTokens} meta)`
+    );
+
+    console.log(
+      `  ${scanBadge} ${pc.bold(audit.skill)} ${pc.dim("·")} ${lintBadge} ${pc.dim("·")} ${budgetText}`
+    );
+
+    for (const finding of audit.scan.findings) {
+      const sev =
+        finding.severity === "CRITICAL"
+          ? `${ICONS.error} ${pc.bgRed(pc.white(" CRITICAL "))}`
+          : finding.severity === "HIGH"
+            ? `${ICONS.error} ${pc.red(pc.bold("HIGH"))}`
+            : finding.severity === "MEDIUM"
+              ? `${ICONS.warning} ${pc.yellow(pc.bold("MEDIUM"))}`
+              : `${ICONS.note} ${pc.cyan(pc.bold("LOW"))}`;
+      console.log(
+        `         ${sev} ${pc.cyan(`${finding.file}:${finding.line}`)} ${pc.dim(`[${finding.ruleId}]`)}`
+      );
+      console.log(`           ${finding.message}`);
+    }
+
+    for (const diag of audit.lint.diagnostics) {
+      const icon = diag.severity === "error" ? ICONS.error : ICONS.warning;
+      console.log(
+        `         ${icon} ${pc.dim(`[lint:${diag.rule}]`)} ${diag.message}`
+      );
+    }
+  }
+
+  console.log();
+
+  if (summary.blocked) {
+    console.log(
+      `${ICONS.error} ${pc.red(pc.bold("Installation blocked:"))} security findings met or exceeded --fail-on ${summary.failOn.toLowerCase()}. Nothing was written to ${pc.cyan(summary.destination)}.`
+    );
+    console.log(
+      `${ICONS.note} ${pc.dim("Review the findings above. Only pass --force if you have audited and trust this source.")}`
+    );
+    console.log();
+    return;
+  }
+
+  if (summary.forced) {
+    console.log(
+      `${ICONS.error} ${pc.bgRed(pc.white(" WARNING "))} ${pc.red(pc.bold("Security gate bypassed with --force! Proceeding despite findings at or above --fail-on " + summary.failOn.toLowerCase() + "."))}`
+    );
+  }
+
+  if (summary.dryRun) {
+    console.log(
+      `${ICONS.note} Dry run complete — ${summary.audits.length} skill${summary.audits.length === 1 ? "" : "s"} passed security gate. No files were written to ${pc.cyan(summary.destination)}.`
+    );
+  } else {
+    console.log(
+      `${ICONS.success} Installed ${pc.bold(String(summary.installed.length))} skill${summary.installed.length === 1 ? "" : "s"} into ${pc.cyan(summary.destination)}: ${summary.installed.map((s) => pc.cyan(s)).join(", ")}`
+    );
+    console.log(
+      `${ICONS.note} ${pc.dim('Run "skillguard sync" to link installed skills across your coding agents.')}`
+    );
+  }
+  console.log();
+}

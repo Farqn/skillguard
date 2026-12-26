@@ -24,11 +24,24 @@ export interface TargetDirectory {
   agents: AgentId[];
 }
 
+export interface ScanPolicyConfig {
+  failOn?: "critical" | "high" | "medium" | "low";
+  ignoreRules?: string[];
+  ignorePaths?: string[];
+}
+
+export interface BudgetPolicyConfig {
+  maxMetadataTokens?: number;
+  maxSkillTokens?: number;
+}
+
 export interface SkillGuardConfig {
   sourceDir: string;
   agents: AgentId[];
   mode: SyncMode;
   includeOptionalDirs?: boolean;
+  scan?: ScanPolicyConfig;
+  budget?: BudgetPolicyConfig;
 }
 
 export const DEFAULT_SOURCE_DIR = ".skills";
@@ -130,17 +143,96 @@ export interface LoadedConfig {
   exists: boolean;
 }
 
+const AGENT_ALIASES: Record<string, AgentId> = {
+  "claude-code": "claude",
+};
+
+function normalizeAgentId(value: string): AgentId | null {
+  const lower = value.trim().toLowerCase();
+  if (isValidAgentId(lower)) {
+    return lower;
+  }
+  const alias = AGENT_ALIASES[lower];
+  return alias ?? null;
+}
+
+function parseScanPolicy(raw: unknown): ScanPolicyConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const policy: ScanPolicyConfig = {};
+
+  if (typeof obj["failOn"] === "string") {
+    const normalized = obj["failOn"].trim().toLowerCase();
+    if (
+      normalized === "critical" ||
+      normalized === "high" ||
+      normalized === "medium" ||
+      normalized === "low"
+    ) {
+      policy.failOn = normalized;
+    }
+  }
+
+  if (Array.isArray(obj["ignoreRules"])) {
+    policy.ignoreRules = obj["ignoreRules"]
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .map((item) => item.trim().toUpperCase());
+  }
+
+  if (Array.isArray(obj["ignorePaths"])) {
+    policy.ignorePaths = obj["ignorePaths"]
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .map((item) => normalizeRelativeDir(item.trim()));
+  }
+
+  return Object.keys(policy).length > 0 ? policy : undefined;
+}
+
+function parseBudgetPolicy(raw: unknown): BudgetPolicyConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const policy: BudgetPolicyConfig = {};
+
+  if (
+    typeof obj["maxMetadataTokens"] === "number" &&
+    Number.isFinite(obj["maxMetadataTokens"]) &&
+    obj["maxMetadataTokens"] >= 0
+  ) {
+    policy.maxMetadataTokens = obj["maxMetadataTokens"];
+  }
+
+  if (
+    typeof obj["maxSkillTokens"] === "number" &&
+    Number.isFinite(obj["maxSkillTokens"]) &&
+    obj["maxSkillTokens"] >= 0
+  ) {
+    policy.maxSkillTokens = obj["maxSkillTokens"];
+  }
+
+  return Object.keys(policy).length > 0 ? policy : undefined;
+}
+
 export async function loadConfig(cwd: string): Promise<LoadedConfig> {
   const configPath = path.join(cwd, CONFIG_FILENAME);
 
   try {
     const raw = await readFile(configPath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<SkillGuardConfig>;
+    const parsed = JSON.parse(raw) as Partial<SkillGuardConfig> & {
+      source?: unknown;
+    };
 
     const agents: AgentId[] = Array.isArray(parsed.agents)
-      ? parsed.agents.filter(
-          (item): item is AgentId =>
-            typeof item === "string" && isValidAgentId(item)
+      ? Array.from(
+          new Set(
+            parsed.agents
+              .filter((item): item is string => typeof item === "string")
+              .map((item) => normalizeAgentId(item))
+              .filter((item): item is AgentId => item !== null)
+          )
         )
       : [...DEFAULT_CONFIG.agents];
 
@@ -149,22 +241,29 @@ export async function loadConfig(cwd: string): Promise<LoadedConfig> {
         ? parsed.mode
         : DEFAULT_CONFIG.mode;
 
-    const sourceDir =
+    const rawSourceDir =
       typeof parsed.sourceDir === "string" && parsed.sourceDir.trim().length > 0
         ? parsed.sourceDir.trim()
-        : DEFAULT_CONFIG.sourceDir;
+        : typeof parsed.source === "string" && parsed.source.trim().length > 0
+          ? parsed.source.trim()
+          : DEFAULT_CONFIG.sourceDir;
 
     const includeOptionalDirs =
       typeof parsed.includeOptionalDirs === "boolean"
         ? parsed.includeOptionalDirs
         : DEFAULT_CONFIG.includeOptionalDirs;
 
+    const scan = parseScanPolicy(parsed.scan);
+    const budget = parseBudgetPolicy(parsed.budget);
+
     return {
       config: {
-        sourceDir,
+        sourceDir: rawSourceDir,
         agents,
         mode,
         includeOptionalDirs,
+        ...(scan ? { scan } : {}),
+        ...(budget ? { budget } : {}),
       },
       configPath,
       exists: true,

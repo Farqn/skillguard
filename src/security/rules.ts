@@ -205,17 +205,95 @@ export function formatLineSnippet(line: string): string {
   return `${compact.slice(0, MAX_SNIPPET_LENGTH - 3)}...`;
 }
 
+export interface ScanContentOptions {
+  ignoreRules?: ReadonlySet<string> | readonly string[];
+  suppressAll?: boolean;
+}
+
+export interface ScanFileResult {
+  findings: SecurityFinding[];
+  suppressedCount: number;
+}
+
+const INLINE_IGNORE_PATTERNS: readonly RegExp[] = [
+  /<!--\s*skillguard-ignore\s*:\s*([A-Za-z0-9_,\s*-]+?)\s*-->/gi,
+  /(?:^|[\s;])#\s*skillguard-ignore\s*:\s*([A-Za-z0-9_,\s*-]+)\s*$/gi,
+  /(?:^|[\s;])\/\/\s*skillguard-ignore\s*:\s*([A-Za-z0-9_,\s*-]+)\s*$/gi,
+];
+
+/**
+ * Extracts rule IDs listed in inline `skillguard-ignore:` directives on a line.
+ */
+export function parseInlineIgnoreRules(line: string): Set<string> {
+  const ignored = new Set<string>();
+  for (const pattern of INLINE_IGNORE_PATTERNS) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(line)) !== null) {
+      const rawList = match[1] ?? "";
+      for (const token of rawList.split(/[,\s]+/)) {
+        const cleaned = token.trim().toUpperCase();
+        if (cleaned.length > 0) {
+          ignored.add(cleaned);
+        }
+      }
+    }
+  }
+  return ignored;
+}
+
+function isRuleSuppressed(
+  ruleId: string,
+  lineIndex: number,
+  lineIgnores: readonly Set<string>[],
+  globalIgnoreRules: ReadonlySet<string>,
+  suppressAll: boolean
+): boolean {
+  if (suppressAll) {
+    return true;
+  }
+  const upperId = ruleId.toUpperCase();
+  if (globalIgnoreRules.has(upperId) || globalIgnoreRules.has("*")) {
+    return true;
+  }
+  const sameLine = lineIgnores[lineIndex];
+  if (sameLine && (sameLine.has(upperId) || sameLine.has("*"))) {
+    return true;
+  }
+  if (lineIndex > 0) {
+    const prevLine = lineIgnores[lineIndex - 1];
+    if (prevLine && (prevLine.has(upperId) || prevLine.has("*"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Scans a single text file's contents against all line-level and cross-line
- * security rules, returning findings sorted by line number and severity.
+ * security rules, applying inline ignore directives and global ignore rules,
+ * returning both active findings and the count of suppressed findings.
  */
-export function scanFileContent(
+export function scanFileContentWithMeta(
   content: string,
-  relativeFile: string
-): SecurityFinding[] {
+  relativeFile: string,
+  options: ScanContentOptions = {}
+): ScanFileResult {
   const normalized = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const lines = normalized.split("\n");
-  const findings: SecurityFinding[] = [];
+  const rawFindings: SecurityFinding[] = [];
+
+  const lineIgnores = lines.map((line) => parseInlineIgnoreRules(line));
+  const globalIgnoreRules = new Set<string>();
+  if (options.ignoreRules) {
+    for (const rule of options.ignoreRules) {
+      const cleaned = rule.trim().toUpperCase();
+      if (cleaned.length > 0) {
+        globalIgnoreRules.add(cleaned);
+      }
+    }
+  }
+  const suppressAll = Boolean(options.suppressAll);
 
   let firstSecretLine: number | null = null;
   let firstNetworkLine: number | null = null;
@@ -250,7 +328,7 @@ export function scanFileContent(
         continue;
       }
 
-      findings.push({
+      rawFindings.push({
         ruleId: rule.id,
         category: rule.category,
         severity: rule.severity,
@@ -273,7 +351,7 @@ export function scanFileContent(
 
     if (hasSecret && hasNetwork) {
       sameLineExfilDetected = true;
-      findings.push({
+      rawFindings.push({
         ruleId: "CRED_ENV_EXFILTRATION",
         category: "credential-exfiltration",
         severity: "CRITICAL",
@@ -293,7 +371,7 @@ export function scanFileContent(
     firstNetworkLine !== null
   ) {
     const sinkLineText = lines[firstNetworkLine - 1] ?? "";
-    findings.push({
+    rawFindings.push({
       ruleId: "CRED_ENV_EXFILTRATION",
       category: "credential-exfiltration",
       severity: "CRITICAL",
@@ -304,6 +382,25 @@ export function scanFileContent(
     });
   }
 
+  const findings: SecurityFinding[] = [];
+  let suppressedCount = 0;
+
+  for (const finding of rawFindings) {
+    if (
+      isRuleSuppressed(
+        finding.ruleId,
+        finding.line - 1,
+        lineIgnores,
+        globalIgnoreRules,
+        suppressAll
+      )
+    ) {
+      suppressedCount++;
+    } else {
+      findings.push(finding);
+    }
+  }
+
   findings.sort((a, b) => {
     const rankDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
     if (rankDiff !== 0) {
@@ -312,7 +409,19 @@ export function scanFileContent(
     return a.line - b.line;
   });
 
-  return findings;
+  return { findings, suppressedCount };
+}
+
+/**
+ * Scans a single text file's contents against all line-level and cross-line
+ * security rules, returning findings sorted by line number and severity.
+ */
+export function scanFileContent(
+  content: string,
+  relativeFile: string,
+  options: ScanContentOptions = {}
+): SecurityFinding[] {
+  return scanFileContentWithMeta(content, relativeFile, options).findings;
 }
 
 export function parseSeverityThreshold(input: string): SecuritySeverity {
