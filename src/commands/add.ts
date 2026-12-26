@@ -3,6 +3,7 @@ import path from "node:path";
 import pc from "picocolors";
 import {
   discoverSkills,
+  isValidKebabCase,
   parseSkillFile,
   SKILL_FILENAME,
   type DiscoveredSkill,
@@ -26,10 +27,12 @@ import {
   ensureDir,
   findDirectoriesNamed,
   INSTALL_SKIPPED_DIRS,
+  normalizePathForCompare,
   pathExists,
   removeEntry,
 } from "../utils/fs.js";
 import {
+  extractRepoNameFromUrl,
   parseSkillSource,
   stageSourceToTemp,
   validateNoEscapingSymlinks,
@@ -171,6 +174,33 @@ export async function addSkills(
       );
     }
 
+    // For root-level skills in a cloned Git repo (where stageSourceToTemp clones into "repo"),
+    // resolve the skill name from valid frontmatter `name`, falling back to the repository name.
+    if (
+      parsedSource.kind === "git" &&
+      !parsedSource.subpath &&
+      discovered.length === 1 &&
+      normalizePathForCompare(discovered[0]!.skillDir) ===
+        normalizePathForCompare(staged.stagedTargetDir)
+    ) {
+      const rootSkill = discovered[0]!;
+      const parsedRoot = await parseSkillFile(rootSkill.skillFile);
+      const rawFmName =
+        typeof parsedRoot.frontmatter?.["name"] === "string"
+          ? parsedRoot.frontmatter["name"].trim()
+          : "";
+      const resolvedName =
+        rawFmName.length > 0 && isValidKebabCase(rawFmName)
+          ? rawFmName
+          : (extractRepoNameFromUrl(parsedSource.repoUrl) ?? rootSkill.name);
+
+      validateSkillNameSafe(resolvedName);
+      discovered[0] = {
+        ...rootSkill,
+        name: resolvedName,
+      };
+    }
+
     let selected: DiscoveredSkill[];
     if (options.skill) {
       const match = discovered.find((s) => s.name === options.skill);
@@ -225,8 +255,12 @@ export async function addSkills(
         flagInlineIgnoreDirectives: true,
       });
       const parsedSkill = await parseSkillFile(candidate.skillFile);
-      const lint = await lintSkill(parsedSkill, staged.tempRoot);
-      const budget = estimateSkillBudget(parsedSkill);
+      const effectiveParsed =
+        parsedSkill.folderName === candidate.name
+          ? parsedSkill
+          : { ...parsedSkill, folderName: candidate.name };
+      const lint = await lintSkill(effectiveParsed, staged.tempRoot);
+      const budget = estimateSkillBudget(effectiveParsed);
 
       const blockedByScan = scan.findings.some(
         (f) => SEVERITY_RANK[f.severity] >= thresholdRank

@@ -238,6 +238,23 @@ export async function parseSkillSource(
 }
 
 /**
+ * Extracts the repository name from a Git URL (HTTPS, SSH, SCP-style, or file://),
+ * stripping any trailing slashes or `.git` suffix.
+ */
+export function extractRepoNameFromUrl(repoUrl: string): string | null {
+  const cleaned = repoUrl.trim().replace(/[\\/]+$/, "").replace(/\.git$/i, "");
+  if (!cleaned) {
+    return null;
+  }
+  const segments = cleaned.split(/[/:\\]/).filter((seg) => seg.length > 0);
+  const last = segments[segments.length - 1];
+  if (!last || last === "." || last === "..") {
+    return null;
+  }
+  return last;
+}
+
+/**
  * Validates that a skill folder name is safe and contains no path traversal or separators.
  */
 export function validateSkillNameSafe(skillName: string): void {
