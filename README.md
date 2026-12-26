@@ -5,9 +5,7 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-<!-- Demo GIF (uncomment once assets/demo.gif is uploaded):
-![skillguard demo](https://raw.githubusercontent.com/Farqn/skillguard/main/assets/demo.gif)
--->
+![skillguard terminal demo](https://raw.githubusercontent.com/Farqn/skillguard/main/assets/demo.svg)
 
 **Scan, lint, budget, sync, and monitor AI coding agent skills (`SKILL.md`) across every coding agent from a single source of truth.**
 
