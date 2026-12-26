@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  buildManagedHookBlock,
   getHookStatus,
   HOOK_END_MARKER,
   HOOK_START_MARKER,
@@ -203,5 +204,27 @@ describe("skillguard hook", () => {
     expect(await readFile(secondForce.backupPath!, "utf8")).toContain(
       "user hook v2"
     );
+  });
+
+  it("extracts staged index contents into a temp dir and audits changed skills even outside sourceDir", () => {
+    const block = buildManagedHookBlock({ skillsDir: ".skills" });
+
+    // Must extract staged (index) files into a temporary directory rather than scanning working tree
+    expect(block).toContain("mktemp -d");
+    expect(block).toContain("git checkout-index");
+    expect(block).toContain("git ls-files --cached");
+    // Must pass the staged target directory to scan and lint (not bare `_sg_run scan` on working tree)
+    expect(block).toMatch(/_sg_run scan "\$_sg_target"/);
+    expect(block).toMatch(/_sg_run lint "\$_sg_target"/);
+    // Must clean up the temporary directory
+    expect(block).toContain('rm -rf "$_sg_tmp"');
+
+    // With skipLint: true, lint must be omitted while scan still targets $_sg_target
+    const scanOnlyBlock = buildManagedHookBlock({
+      skillsDir: ".skills",
+      skipLint: true,
+    });
+    expect(scanOnlyBlock).toMatch(/_sg_run scan "\$_sg_target"/);
+    expect(scanOnlyBlock).not.toContain("_sg_run lint");
   });
 });
