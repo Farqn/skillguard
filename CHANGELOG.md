@@ -5,6 +5,14 @@ All notable changes to `@farqn/skillguard` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-26
+
+### Fixed
+
+- **Non-Elevated Windows Symlink Handling:**
+  - Validate escaping symlinks and junctions in local sources before staging so unprivileged Windows terminals do not fail with `EPERM` prior to the security check.
+  - Added `copyDirectorySafe` with junction and copy fallbacks for safe internal symlinks on non-elevated Windows environments.
+
 ## [1.0.0] - 2026-12-26
 
 ### Added
