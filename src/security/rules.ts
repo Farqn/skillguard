@@ -1082,9 +1082,43 @@ export function scanFileContentWithMeta(
     }
   }
 
+  const isMarkdown =
+    fileType !== "script" &&
+    (fileType === "skill" || /\.(?:md|mdx|markdown)$/i.test(relativeFile));
+
   let firstSecretLine: number | null = null;
   let firstNetworkLine: number | null = null;
   let sameLineExfilDetected = false;
+
+  // Markdown fenced code-block tracking for CRED_ENV_EXFILTRATION
+  let inCodeFence = false;
+  let activeFenceChar = "";
+  let activeFenceLen = 0;
+  let blockSecretLine: number | null = null;
+  let blockNetworkLine: number | null = null;
+  let blockSameLineDetected = false;
+
+  const flushMarkdownBlockExfil = (): void => {
+    if (
+      !blockSameLineDetected &&
+      blockSecretLine !== null &&
+      blockNetworkLine !== null
+    ) {
+      const sinkLineText = lines[blockNetworkLine - 1] ?? "";
+      rawFindings.push({
+        ruleId: "CRED_ENV_EXFILTRATION",
+        category: "credential-exfiltration",
+        severity: "CRITICAL",
+        message: `Outbound network call in a code block that also accesses secrets/environment variables (line ${blockSecretLine}).`,
+        file: relativeFile,
+        line: blockNetworkLine,
+        snippet: formatLineSnippet(sinkLineText),
+      });
+    }
+    blockSecretLine = null;
+    blockNetworkLine = null;
+    blockSameLineDetected = false;
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
@@ -1156,6 +1190,69 @@ export function scanFileContentWithMeta(
       });
     }
 
+    if (isMarkdown) {
+      const trimmed = line.trimStart();
+      const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (fenceMatch && fenceMatch[1]) {
+        const marker = fenceMatch[1];
+        if (!inCodeFence) {
+          inCodeFence = true;
+          activeFenceChar = marker[0] ?? "`";
+          activeFenceLen = marker.length;
+          blockSecretLine = null;
+          blockNetworkLine = null;
+          blockSameLineDetected = false;
+        } else if (
+          marker[0] === activeFenceChar &&
+          marker.length >= activeFenceLen
+        ) {
+          flushMarkdownBlockExfil();
+          inCodeFence = false;
+          activeFenceChar = "";
+          activeFenceLen = 0;
+        }
+        continue;
+      }
+
+      const hasSecret = SECRET_ENV_PATTERN.test(line);
+      const hasNetwork = NETWORK_SINK_PATTERN.test(line);
+
+      if (inCodeFence) {
+        if (hasSecret && blockSecretLine === null) {
+          blockSecretLine = lineNumber;
+        }
+        if (hasNetwork && blockNetworkLine === null) {
+          blockNetworkLine = lineNumber;
+        }
+        if (hasSecret && hasNetwork) {
+          blockSameLineDetected = true;
+          rawFindings.push({
+            ruleId: "CRED_ENV_EXFILTRATION",
+            category: "credential-exfiltration",
+            severity: "CRITICAL",
+            message:
+              "Potential secret or environment variable exfiltration combined with an outbound network call.",
+            file: relativeFile,
+            line: lineNumber,
+            snippet: formatLineSnippet(line),
+          });
+        }
+      } else if (hasSecret && hasNetwork) {
+        // Plain Markdown prose: report same-line mentions at lower severity (MEDIUM)
+        rawFindings.push({
+          ruleId: "CRED_ENV_EXFILTRATION",
+          category: "credential-exfiltration",
+          severity: "MEDIUM",
+          message:
+            "Secret or environment variable and outbound network tool mentioned on the same line in Markdown prose.",
+          file: relativeFile,
+          line: lineNumber,
+          snippet: formatLineSnippet(line),
+        });
+      }
+      continue;
+    }
+
     const hasSecret = SECRET_ENV_PATTERN.test(line);
     const hasNetwork = NETWORK_SINK_PATTERN.test(line);
 
@@ -1181,12 +1278,16 @@ export function scanFileContentWithMeta(
     }
   }
 
-  // Cross-line correlation: secret/env access combined with network call in the same file
-  if (
+  if (isMarkdown) {
+    if (inCodeFence) {
+      flushMarkdownBlockExfil();
+    }
+  } else if (
     !sameLineExfilDetected &&
     firstSecretLine !== null &&
     firstNetworkLine !== null
   ) {
+    // Cross-line correlation: secret/env access combined with network call in the same script/file
     const sinkLineText = lines[firstNetworkLine - 1] ?? "";
     rawFindings.push({
       ruleId: "CRED_ENV_EXFILTRATION",
