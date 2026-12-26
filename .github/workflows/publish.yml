@@ -1,0 +1,81 @@
+name: Publish to npm
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "schemas/**"
+      - "package.json"
+      - "package-lock.json"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "LICENSE"
+  workflow_dispatch:
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish @farqn/skillguard
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Auto-bump patch version if already published
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { execSync } = require("node:child_process");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            let published = "";
+            try {
+              published = execSync("npm view @farqn/skillguard version", { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+            } catch {
+              console.log("Package not yet published on npm; using " + pkg.version);
+              process.exit(0);
+            }
+            const parse = (v) => v.split("-")[0].split(".").map(Number);
+            const [lMaj, lMin, lPat] = parse(pkg.version);
+            const [pMaj, pMin, pPat] = parse(published);
+            const cmp = lMaj - pMaj || lMin - pMin || lPat - pPat;
+            if (cmp <= 0) {
+              pkg.version = `${pMaj}.${pMin}.${pPat + 1}`;
+              fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+              console.log(`Bumped version from ${published} -> ${pkg.version} (CI only)`);
+            } else {
+              console.log(`Keeping package.json version ${pkg.version} (published: ${published})`);
+            }
+          '
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      - name: Publish to npm
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
