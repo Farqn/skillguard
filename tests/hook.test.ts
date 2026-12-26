@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,19 @@ import {
 import { pathExists } from "../src/utils/fs.js";
 
 const tempDirs: string[] = [];
+
+function realPath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    try {
+      return fs.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  }
+}
 
 async function createMockRepo(withGit = true): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "skillguard-hook-"));
@@ -166,7 +180,9 @@ describe("skillguard hook", () => {
     const installed = await installHook({ cwd: worktree, silent: true });
     expect(installed.action).toBe("installed");
     expect(installed.skillsDir).toBe("custom-skills");
-    expect(installed.hookPath).toBe(path.join(actualGitDir, "hooks", "pre-commit"));
+    expect(realPath(installed.hookPath)).toBe(
+      realPath(path.join(actualGitDir, "hooks", "pre-commit"))
+    );
 
     const content = await readFile(installed.hookPath, "utf8");
     expect(content).toContain("_sg_dir='custom-skills'");
@@ -180,8 +196,8 @@ describe("skillguard hook", () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const firstForce = await installHook({ cwd: repo, force: true });
     expect(firstForce.action).toBe("installed");
-    expect(firstForce.backupPath).toBe(
-      path.join(repo, ".git", "hooks", "pre-commit.bak")
+    expect(realPath(firstForce.backupPath!)).toBe(
+      realPath(path.join(repo, ".git", "hooks", "pre-commit.bak"))
     );
     expect(await readFile(firstForce.backupPath!, "utf8")).toContain(
       "user hook v1"
@@ -199,8 +215,8 @@ describe("skillguard hook", () => {
       force: true,
       silent: true,
     });
-    expect(secondForce.backupPath).toBe(
-      path.join(repo, ".git", "hooks", "pre-commit.bak.1")
+    expect(realPath(secondForce.backupPath!)).toBe(
+      realPath(path.join(repo, ".git", "hooks", "pre-commit.bak.1"))
     );
     expect(
       await readFile(path.join(repo, ".git", "hooks", "pre-commit.bak"), "utf8")
@@ -243,8 +259,8 @@ describe("skillguard hook", () => {
       });
 
       const huskyInstall = await installHook({ cwd: huskyRepo, silent: true });
-      expect(path.resolve(huskyInstall.hookPath)).toBe(
-        path.resolve(huskyRepo, ".husky", "pre-commit")
+      expect(realPath(huskyInstall.hookPath)).toBe(
+        realPath(path.resolve(huskyRepo, ".husky", "pre-commit"))
       );
       expect(await pathExists(path.join(huskyRepo, ".husky", "pre-commit"))).toBe(
         true
@@ -270,8 +286,8 @@ describe("skillguard hook", () => {
       });
 
       const wtInstall = await installHook({ cwd: wtDir, silent: true });
-      expect(path.resolve(wtInstall.hookPath)).toBe(
-        path.resolve(mainRepo, ".git", "hooks", "pre-commit")
+      expect(realPath(wtInstall.hookPath)).toBe(
+        realPath(path.resolve(mainRepo, ".git", "hooks", "pre-commit"))
       );
     },
     15_000
