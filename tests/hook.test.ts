@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getHookStatus,
   HOOK_END_MARKER,
@@ -23,6 +23,7 @@ async function createMockRepo(withGit = true): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))
   );
@@ -164,5 +165,43 @@ describe("skillguard hook", () => {
 
     const content = await readFile(installed.hookPath, "utf8");
     expect(content).toContain("_sg_dir='custom-skills'");
+  });
+
+  it("backs up an existing unmanaged pre-commit hook to pre-commit.bak (numbered if needed) before --force overwrite", async () => {
+    const repo = await createMockRepo(true);
+    const hookPath = path.join(repo, ".git", "hooks", "pre-commit");
+    await writeFile(hookPath, "#!/bin/sh\necho 'user hook v1'\n", "utf8");
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const firstForce = await installHook({ cwd: repo, force: true });
+    expect(firstForce.action).toBe("installed");
+    expect(firstForce.backupPath).toBe(
+      path.join(repo, ".git", "hooks", "pre-commit.bak")
+    );
+    expect(await readFile(firstForce.backupPath!, "utf8")).toContain(
+      "user hook v1"
+    );
+    expect(
+      logSpy.mock.calls.some((args) =>
+        String(args[0]).includes("pre-commit.bak")
+      )
+    ).toBe(true);
+
+    // Replace hook again with another unmanaged script and --force -> numbered backup pre-commit.bak.1
+    await writeFile(hookPath, "#!/bin/sh\necho 'user hook v2'\n", "utf8");
+    const secondForce = await installHook({
+      cwd: repo,
+      force: true,
+      silent: true,
+    });
+    expect(secondForce.backupPath).toBe(
+      path.join(repo, ".git", "hooks", "pre-commit.bak.1")
+    );
+    expect(
+      await readFile(path.join(repo, ".git", "hooks", "pre-commit.bak"), "utf8")
+    ).toContain("user hook v1");
+    expect(await readFile(secondForce.backupPath!, "utf8")).toContain(
+      "user hook v2"
+    );
   });
 });

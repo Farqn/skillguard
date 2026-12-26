@@ -2,7 +2,7 @@ import { chmod, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import pc from "picocolors";
 import { loadConfig, normalizeRelativeDir } from "../registry.js";
-import { ensureDir, lstatSafe } from "../utils/fs.js";
+import { ensureDir, lstatSafe, pathExists } from "../utils/fs.js";
 import { ICONS } from "../utils/icons.js";
 
 export const HOOK_START_MARKER = "# >>> skillguard-hook-start";
@@ -27,6 +27,7 @@ export interface HookInstallResult {
   hookPath: string;
   skillsDir: string;
   skipLint: boolean;
+  backupPath?: string;
 }
 
 export interface HookUninstallOptions {
@@ -229,6 +230,16 @@ async function ensureExecutable(filePath: string): Promise<void> {
   }
 }
 
+async function allocateHookBackupPath(hookPath: string): Promise<string> {
+  let candidate = `${hookPath}.bak`;
+  let counter = 1;
+  while (await pathExists(candidate)) {
+    candidate = `${hookPath}.bak.${counter}`;
+    counter++;
+  }
+  return candidate;
+}
+
 export async function installHook(
   options: HookInstallOptions = {}
 ): Promise<HookInstallResult> {
@@ -259,6 +270,7 @@ export async function installHook(
   }
 
   let action: HookInstallResult["action"];
+  let backupPath: string | undefined;
 
   if (existingContent === null) {
     await writeFile(git.preCommitPath, `#!/bin/sh\n\n${block}\n`, "utf8");
@@ -285,6 +297,10 @@ export async function installHook(
         action = "updated";
       }
     } else if (force) {
+      if (!isEffectivelyEmptyHook(normalized)) {
+        backupPath = await allocateHookBackupPath(git.preCommitPath);
+        await writeFile(backupPath, existingContent, "utf8");
+      }
       await writeFile(git.preCommitPath, `#!/bin/sh\n\n${block}\n`, "utf8");
       await ensureExecutable(git.preCommitPath);
       action = "installed";
@@ -305,12 +321,19 @@ export async function installHook(
     hookPath: git.preCommitPath,
     skillsDir,
     skipLint,
+    ...(backupPath ? { backupPath } : {}),
   };
 
   if (!options.silent) {
     const relHook = path.relative(cwd, git.preCommitPath).replace(/\\/g, "/");
     const modeLabel = skipLint ? "scan only (--skip-lint)" : "scan + lint";
     console.log();
+    if (backupPath) {
+      const relBackup = path.relative(cwd, backupPath).replace(/\\/g, "/");
+      console.log(
+        `${ICONS.note} Backed up existing pre-commit hook to ${pc.cyan(relBackup)}.`
+      );
+    }
     if (action === "already-installed") {
       console.log(
         `${ICONS.note} skillguard pre-commit hook is already installed at ${pc.cyan(relHook)}.`
