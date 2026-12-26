@@ -44,6 +44,7 @@ export interface UpdateOptions {
   lockfile?: string;
   failOn?: string;
   force?: boolean;
+  overwriteLocal?: boolean;
   dryRun?: boolean;
   sync?: boolean;
   json?: boolean;
@@ -78,6 +79,7 @@ export interface SkillUpdateResult {
   lint?: SkillLintResult;
   budget?: SkillBudgetReport;
   forced?: boolean;
+  localModified?: boolean;
   warnings?: string[];
   reason?: string;
 }
@@ -143,6 +145,7 @@ export async function updateSkills(
   );
   const dryRun = Boolean(options.dryRun);
   const force = Boolean(options.force);
+  const overwriteLocal = Boolean(options.overwriteLocal);
   const thresholdRank = SEVERITY_RANK[failOn];
 
   if (skillArg !== undefined) {
@@ -235,6 +238,29 @@ export async function updateSkills(
       );
     }
 
+    const installedExists = await pathExists(installedDir);
+    const installedIntegrity = installedExists
+      ? await computeSkillIntegrity(installedDir)
+      : { integrity: "", files: {} };
+
+    if (
+      installedExists &&
+      installedIntegrity.integrity !== entry.integrity &&
+      !overwriteLocal
+    ) {
+      results.push({
+        skill: name,
+        status: "SKIPPED",
+        sourceSpec: source.spec,
+        previousIntegrity: installedIntegrity.integrity,
+        ...(source.ref ? { previousRef: source.ref } : {}),
+        localModified: true,
+        reason:
+          "Local modifications detected (installed files differ from lockfile). Pass --overwrite-local to replace local changes.",
+      });
+      continue;
+    }
+
     const parsedSource = await parseSkillSource(source.spec, cwd);
     const staged = await stageSourceToTemp(parsedSource);
 
@@ -291,10 +317,6 @@ export async function updateSkills(
       }
 
       const stagedIntegrity = await computeSkillIntegrity(match.skillDir);
-      const installedExists = await pathExists(installedDir);
-      const installedIntegrity = installedExists
-        ? await computeSkillIntegrity(installedDir)
-        : { integrity: "", files: {} };
 
       const diff = diffFileMaps(installedIntegrity.files, stagedIntegrity.files);
       const newRef =

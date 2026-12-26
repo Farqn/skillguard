@@ -90,6 +90,10 @@ program
   .option("--dry-run", "Stage, diff, and audit upstream updates without writing files")
   .option("-f, --force", "Bypass the security gate even when blocking findings are detected")
   .option(
+    "--overwrite-local",
+    "Overwrite locally modified skills whose on-disk integrity differs from the lockfile"
+  )
+  .option(
     "--fail-on <level>",
     "Abort updating a skill if findings meet or exceed severity (critical, high, medium, low; default: high or config)"
   )
@@ -103,6 +107,7 @@ program
       opts: {
         dryRun?: boolean;
         force?: boolean;
+        overwriteLocal?: boolean;
         failOn?: string;
         sync?: boolean;
         lockfile?: string;
@@ -113,6 +118,7 @@ program
       const summary = await updateSkills(skill, {
         dryRun: opts.dryRun,
         force: opts.force,
+        overwriteLocal: opts.overwriteLocal,
         failOn: opts.failOn,
         sync: opts.sync,
         lockfile: opts.lockfile,
