@@ -228,7 +228,7 @@ export async function loadConfig(cwd: string): Promise<LoadedConfig> {
     const agents: AgentId[] = Array.isArray(parsed.agents)
       ? Array.from(
           new Set(
-            parsed.agents
+            (parsed.agents as unknown[])
               .filter((item): item is string => typeof item === "string")
               .map((item) => normalizeAgentId(item))
               .filter((item): item is AgentId => item !== null)
