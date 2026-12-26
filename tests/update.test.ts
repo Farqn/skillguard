@@ -518,4 +518,58 @@ describe("skillguard update (offline local fixtures)", () => {
       "Clean upstream update."
     );
   });
+
+  it("handles per-skill fetch failures with FAILED status, persists successful updates to lockfile, and sets shouldFail", async () => {
+    const projectDir = await createTempDir("sg-upd-partial-proj-");
+    const upstreamA = await createTempDir("sg-upd-partial-a-");
+    const upstreamB = await createTempDir("sg-upd-partial-b-");
+    const upstreamC = await createTempDir("sg-upd-partial-c-");
+
+    await writeSkillFixture(upstreamA, "alpha-ok", "# Alpha v1");
+    await writeSkillFixture(upstreamB, "beta-broken", "# Beta v1");
+    await writeSkillFixture(upstreamC, "gamma-ok", "# Gamma v1");
+
+    await addSkills(upstreamA, { cwd: projectDir, lock: true, silent: true });
+    await addSkills(upstreamB, { cwd: projectDir, lock: true, silent: true });
+    await addSkills(upstreamC, { cwd: projectDir, lock: true, silent: true });
+
+    // Upstream A and C get clean v2 updates; upstream B disappears
+    await writeSkillFixture(upstreamA, "alpha-ok", "# Alpha v2");
+    await rm(upstreamB, { recursive: true, force: true });
+    await writeSkillFixture(upstreamC, "gamma-ok", "# Gamma v2");
+
+    const summary = await updateSkills(undefined, {
+      cwd: projectDir,
+      silent: true,
+    });
+
+    expect(summary.shouldFail).toBe(true);
+    expect(summary.lockfileUpdated).toBe(true);
+    expect(summary.counts.updated).toBe(2);
+    expect(summary.counts.failed).toBe(1);
+
+    const betaResult = summary.results.find((r) => r.skill === "beta-broken");
+    expect(betaResult?.status).toBe("FAILED");
+    expect(betaResult?.reason).toMatch(/not found/i);
+
+    // Both alpha-ok and gamma-ok must be updated on disk AND consistent with lockfile
+    expect(
+      await readFile(
+        path.join(projectDir, ".skills", "alpha-ok", "SKILL.md"),
+        "utf8"
+      )
+    ).toContain("# Alpha v2");
+    expect(
+      await readFile(
+        path.join(projectDir, ".skills", "gamma-ok", "SKILL.md"),
+        "utf8"
+      )
+    ).toContain("# Gamma v2");
+
+    const verified = await verifySkills(undefined, {
+      cwd: projectDir,
+      silent: true,
+    });
+    expect(verified.ok).toBe(true);
+  });
 });

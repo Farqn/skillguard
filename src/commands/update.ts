@@ -58,6 +58,7 @@ export type UpdateSkillStatus =
   | "UPDATED"
   | "WOULD UPDATE"
   | "BLOCKED"
+  | "FAILED"
   | "SKIPPED";
 
 export interface SkillFileDiff {
@@ -98,6 +99,7 @@ export interface UpdateSummary {
     upToDate: number;
     blocked: number;
     skipped: number;
+    failed?: number;
   };
   results: SkillUpdateResult[];
 }
@@ -261,14 +263,15 @@ export async function updateSkills(
       continue;
     }
 
-    const parsedSource = await parseSkillSource(source.spec, cwd);
-    const staged = await stageSourceToTemp(parsedSource);
-
-    if (options.onTempDirCreated) {
-      options.onTempDirCreated(staged.tempRoot);
-    }
-
+    let staged: Awaited<ReturnType<typeof stageSourceToTemp>> | null = null;
     try {
+      const parsedSource = await parseSkillSource(source.spec, cwd);
+      staged = await stageSourceToTemp(parsedSource);
+
+      if (options.onTempDirCreated) {
+        options.onTempDirCreated(staged.tempRoot);
+      }
+
       const discovered = await discoverStagedSkillsRecursive(
         staged.stagedTargetDir
       );
@@ -440,8 +443,26 @@ export async function updateSkills(
         forced: blockedByScan && force,
         ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
       });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (skillArg !== undefined && /Security violation/i.test(message)) {
+        throw err;
+      }
+      shouldFail = true;
+      results.push({
+        skill: name,
+        status: "FAILED",
+        sourceSpec: source.spec,
+        previousIntegrity: installedExists
+          ? installedIntegrity.integrity
+          : entry.integrity,
+        ...(source.ref ? { previousRef: source.ref } : {}),
+        reason: message,
+      });
     } finally {
-      await staged.cleanup();
+      if (staged) {
+        await staged.cleanup();
+      }
     }
   }
 
@@ -457,7 +478,8 @@ export async function updateSkills(
 
   results.sort((a, b) => compareCodeUnit(a.skill, b.skill));
 
-  const counts = {
+  let failedCount = 0;
+  const counts: UpdateSummary["counts"] = {
     updated: 0,
     wouldUpdate: 0,
     upToDate: 0,
@@ -478,10 +500,16 @@ export async function updateSkills(
       case "BLOCKED":
         counts.blocked++;
         break;
+      case "FAILED":
+        failedCount++;
+        break;
       case "SKIPPED":
         counts.skipped++;
         break;
     }
+  }
+  if (failedCount > 0) {
+    counts.failed = failedCount;
   }
 
   const summary: UpdateSummary = {
@@ -525,6 +553,8 @@ function formatUpdateStatusBadge(status: UpdateSkillStatus): string {
       return pc.bgGreen(pc.black(" UP TO DATE "));
     case "BLOCKED":
       return pc.bgRed(pc.white(" BLOCKED "));
+    case "FAILED":
+      return pc.bgRed(pc.white(" FAILED "));
     case "SKIPPED":
       return pc.dim("SKIPPED");
   }
@@ -581,6 +611,11 @@ function printUpdateSummary(summary: UpdateSummary): void {
 
     if (item.status === "SKIPPED" && item.reason) {
       console.log(`           ${ICONS.note} ${pc.dim(item.reason)}`);
+      continue;
+    }
+
+    if (item.status === "FAILED" && item.reason) {
+      console.log(`           ${ICONS.error} ${pc.red(item.reason)}`);
       continue;
     }
 
@@ -665,12 +700,15 @@ function printUpdateSummary(summary: UpdateSummary): void {
   if (summary.counts.blocked > 0) {
     parts.push(pc.red(`${summary.counts.blocked} blocked`));
   }
+  if ((summary.counts.failed ?? 0) > 0) {
+    parts.push(pc.red(`${summary.counts.failed} failed`));
+  }
   if (summary.counts.skipped > 0) {
     parts.push(pc.dim(`${summary.counts.skipped} skipped`));
   }
 
   const footerIcon =
-    summary.counts.blocked > 0
+    summary.counts.blocked > 0 || (summary.counts.failed ?? 0) > 0
       ? ICONS.error
       : summary.dryRun
         ? ICONS.note
