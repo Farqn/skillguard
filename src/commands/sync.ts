@@ -28,6 +28,7 @@ export interface SyncOptions {
   overwrite?: boolean;
   dryRun?: boolean;
   clean?: boolean;
+  excludeSkills?: ReadonlySet<string>;
   silent?: boolean;
 }
 
@@ -127,6 +128,9 @@ export async function syncSkills(
   }
 
   const activeSkillNames = new Set(skills.map((s) => s.name));
+  const skillsToSync = options.excludeSkills
+    ? skills.filter((s) => !options.excludeSkills!.has(s.name))
+    : skills;
   const targetDirs = resolveTargetDirectories(selectedAgents, {
     includeOptional,
   });
@@ -156,7 +160,7 @@ export async function syncSkills(
 
     const entries: SyncedSkillEntry[] = [];
 
-    for (const skill of skills) {
+    for (const skill of skillsToSync) {
       const destDir = path.join(absTargetDir, skill.name);
       const res = await linkOrCopyDir(skill.skillDir, destDir, {
         copy: useCopy,
@@ -207,7 +211,7 @@ export async function syncSkills(
     sourceDir: sourceDirRel,
     mode: useCopy ? "copy" : "symlink",
     dryRun,
-    skillsCount: skills.length,
+    skillsCount: skillsToSync.length,
     targets,
     totals: {
       synced,
