@@ -843,8 +843,8 @@ function extractDownloadEvent(
       return {
         kind: "unix",
         lineNumber,
-        target,
-        basename,
+        target: target ?? "index.html",
+        basename: basename ?? "index.html",
         reported: false,
       };
     }
@@ -868,7 +868,7 @@ function segmentReferencesTarget(
   event: DownloadEvent
 ): boolean {
   if (!event.target && !event.basename) {
-    return true;
+    return false;
   }
 
   const candidates = new Set<string>();

