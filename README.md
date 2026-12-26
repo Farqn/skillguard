@@ -17,7 +17,10 @@ Developers routinely switch between **Antigravity**, **Claude Code**, **Cursor**
 
 - **Safe Skill Installer (`add`):** Stages skills from GitHub (`owner/repo`, `owner/repo/path#branch`, full URLs) or local directories into an isolated temp directory, runs `scan`, `lint`, and `budget`, and blocks installation if security findings meet or exceed `--fail-on`—before touching `.skills/`.
 - **Existing Repo Migration (`import`):** Discovers unlinked skills scattered across `.claude/skills`, `.cursor/skills`, `.agent/skills`, `.agents/skills`, `.windsurf/skills`, and `.github/skills`, detects conflicts via content hashes, and consolidates them into `.skills/`.
-- **Security & Prompt Injection Scanner (`scan`):** Audits `SKILL.md`, `scripts/`, and `references/` for piped remote shell execution (`curl | sh`), destructive commands, reverse shells, obfuscated PowerShell, `.env`/SSH/AWS credential exfiltration, prompt injection & stealth concealment instructions, hidden zero-width/BiDi Trojan Source characters, and suspicious Base64 blobs—with `--fail-on` CI gates, `skillguard.json` ignore policies, inline `skillguard-ignore` directives, and `--json` output.
+- **Security & Prompt Injection Scanner (`scan`):** Audits `SKILL.md`, `scripts/`, and `references/` for piped remote shell execution (`curl | sh`), destructive commands, reverse shells, obfuscated PowerShell, `.env`/SSH/AWS credential exfiltration, prompt injection & stealth concealment instructions, hidden zero-width/BiDi Trojan Source characters, and suspicious Base64 blobs—with `--fail-on` CI gates, `skillguard.json` ignore policies, inline `skillguard-ignore` directives, `--format <text|json|sarif>`, and `--output <file>` for GitHub Code Scanning.
+- **Reusable GitHub Action (`action.yml`) & SARIF 2.1.0:** Drop `uses: Farqn/skillguard@main` into any workflow to run `scan`, `lint`, and `budget` in CI and upload SARIF 2.1.0 findings directly to GitHub Security / Code Scanning.
+- **Git Pre-commit Hook Manager (`hook`):** Installs a POSIX-compatible, marker-bounded pre-commit hook into `.git/hooks/pre-commit` without overwriting existing hooks, automatically auditing staged changes to `.skills/` or `SKILL.md`.
+- **Live Watch Mode (`watch`):** Recursively watches `.skills/` with debounced change detection and re-runs `scan`, `lint`, and `sync` on every save.
 - **Agent Skills Spec Linter & Auto-Fixer (`lint --fix`):** Validates YAML frontmatter, strict `kebab-case` naming, directory matching, description length, cross-agent key portability, line limits, and broken links—and automatically fixes safe formatting, line endings, trailing whitespace, and mismatched `name` fields (with optional `--dry-run`).
 - **Sync Health Dashboard (`status`):** Compares canonical skills against every configured target agent directory and displays `Synced`, `Missing`, `Stale/Broken`, and color-coded `SYNCED` / `OUTDATED` / `NOT SYNCED` / `BROKEN` status in a clean table.
 - **Single Source of Truth (`sync`):** Store canonical skills in `.skills/` and link them across all coding agents using Windows junctions or POSIX relative symlinks, with automatic copy fallback, deduplication, `--copy`, `--dry-run`, and `--clean`.
@@ -55,6 +58,10 @@ npx @farqn/skillguard budget
 # Sync skills to your configured coding agents and verify health
 npx @farqn/skillguard sync
 npx @farqn/skillguard status
+
+# Install a managed Git pre-commit hook and watch skills live while editing
+npx @farqn/skillguard hook install
+npx @farqn/skillguard watch
 ```
 
 ### Global install
@@ -122,6 +129,58 @@ Suppressed findings are reported cleanly in the scan summary (e.g., `i 1 finding
 
 ---
 
+## GitHub Action & Code Scanning (SARIF)
+
+Audit skills automatically on every push and pull request with the reusable composite action (`action.yml`) and upload SARIF 2.1.0 findings to GitHub Code Scanning:
+
+```yaml
+name: Skill Security Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  skillguard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run skillguard audit
+        id: skillguard
+        uses: Farqn/skillguard@main
+        with:
+          directory: .skills
+          fail-on: high
+          lint: "true"
+          budget: "true"
+          sarif-file: skillguard.sarif
+          node-version: "20"
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && steps.skillguard.outputs.sarif-file != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.skillguard.outputs.sarif-file }}
+```
+
+| Input | Default | Description |
+| :--- | :--- | :--- |
+| `directory` | `.skills` | Directory containing skills to audit |
+| `fail-on` | `high` | Fail the scan at or above `critical`, `high`, `medium`, or `low` |
+| `lint` | `"true"` | Run `skillguard lint` |
+| `budget` | `"true"` | Run `skillguard budget` |
+| `sarif-file` | `""` | When non-empty, writes SARIF 2.1.0 output to this path and exposes it via `outputs.sarif-file` |
+| `node-version` | `"20"` | Node.js version used to execute `skillguard` |
+
+---
+
 ## Command Reference
 
 ### `skillguard add <source>`
@@ -173,12 +232,16 @@ Scans every skill directory (`SKILL.md`, `scripts/`, and `references/`) against 
 npx @farqn/skillguard scan
 npx @farqn/skillguard scan examples
 npx @farqn/skillguard scan examples --fail-on medium --json
+npx @farqn/skillguard scan examples --format sarif
+npx @farqn/skillguard scan examples --format sarif --output skillguard.sarif
 ```
 
 | Option | Description |
 | :--- | :--- |
 | `--fail-on <severity>` | Fail with exit code `1` at or above `critical`, `high`, `medium`, or `low` (default: `high`) |
-| `--json` | Output machine-readable JSON for CI/CD pipelines |
+| `-f, --format <format>` | Output format: `text`, `json`, or `sarif` (SARIF 2.1.0 for GitHub Code Scanning) |
+| `-o, --output <file>` | Write the scan report to a file (e.g. `skillguard.sarif`) |
+| `--json` | Output machine-readable JSON for CI/CD pipelines (alias for `--format json`) |
 
 Security rule categories:
 - **Dangerous Shell & Command Execution (`CRITICAL` / `HIGH` / `LOW`):** Piped remote execution (`curl | sh`, `wget | bash`), destructive `rm -rf` targets, `chmod 777`, reverse shells (`/dev/tcp/`, `nc -e`, `bash -i >&`, `mkfifo`), obfuscated PowerShell (`-enc`, `-EncodedCommand`, `Invoke-Expression` / `iex`), and `sudo` usage.
@@ -280,6 +343,46 @@ npx @farqn/skillguard budget examples --json
 | `--strict` | Exit with code `1` if configured `budget.maxMetadataTokens` or `budget.maxSkillTokens` thresholds are exceeded |
 | `--json` | Output token budget report as JSON |
 
+### `skillguard hook <install | uninstall | status>`
+
+Manages a POSIX-compatible Git `pre-commit` hook inside `.git/hooks/pre-commit` bounded by `# >>> skillguard-hook-start` and `# <<< skillguard-hook-end` markers. Existing `pre-commit` hooks are preserved automatically when installing or uninstalling.
+
+```bash
+npx @farqn/skillguard hook install
+npx @farqn/skillguard hook install --skip-lint
+npx @farqn/skillguard hook status
+npx @farqn/skillguard hook uninstall
+```
+
+| Subcommand / Option | Description |
+| :--- | :--- |
+| `hook install` | Install or append the managed skillguard pre-commit hook |
+| `hook install --skip-lint` | Only run `skillguard scan` in the hook (skip `lint`) |
+| `hook install --force` | Overwrite an existing hook or refresh the managed skillguard block |
+| `hook uninstall` | Remove only the managed skillguard block (deletes `pre-commit` only if nothing else remains) |
+| `hook status [--json]` | Show whether the Git repo and skillguard pre-commit hook are installed and active |
+
+### `skillguard watch [dir]`
+
+Watches your canonical skills directory recursively (debounced at ~250ms) and automatically runs `scan`, `lint`, and `sync` on every file change without exiting on lint or scan errors. Press `Ctrl+C` to stop cleanly.
+
+```bash
+npx @farqn/skillguard watch
+npx @farqn/skillguard watch --source .skills --no-sync
+npx @farqn/skillguard watch --fail-on medium --all
+```
+
+| Option | Description |
+| :--- | :--- |
+| `-s, --source <dir>` | Override the canonical skills directory to watch |
+| `--fail-on <severity>` | Severity threshold for scan reporting (`critical`, `high`, `medium`, `low`) |
+| `--no-sync` | Disable automatic `skillguard sync` on changes (enabled by default) |
+| `-a, --agents <list>` | Comma-separated target agents for sync |
+| `--all` | Sync to all supported coding agents |
+| `--copy` | Copy skill directories instead of symlinking during sync |
+| `--clean` | Remove stale synced links during sync |
+| `--debounce <ms>` | Customize filesystem event debounce delay (default: `250`) |
+
 ---
 
 ## Example CLI Output
@@ -363,12 +466,13 @@ skillguard budget · token audit for examples
 ├───────────────────┼────────────────┼─────────────────┼─────────────┼───────┼────────┤
 │ Bad_Skill_Name    │             32 │             186 │         218 │    17 │ OK     │
 │ pr-code-review    │            139 │             339 │         478 │    31 │ OK     │
-│ suspicious-helper │             95 │             175 │         270 │    29 │ OK     │
+│ suspicious-helper │            105 │             253 │         358 │    29 │ OK     │
 ├───────────────────┼────────────────┼─────────────────┼─────────────┼───────┼────────┤
-│ TOTAL (3 skills)  │            266 │             700 │         966 │    77 │ OK     │
+│ TOTAL (3 skills)  │            276 │             778 │       1,054 │    77 │ HEAVY  │
 └───────────────────┴────────────────┴─────────────────┴─────────────┴───────┴────────┘
 
-Always-loaded metadata overhead: ~266 tokens across 3 skills.
+Always-loaded metadata overhead: ~276 tokens across 3 skills.
+Thresholds: OK (<= 1,500 tot / <= 200 meta) · HEAVY (> 1,500 tot or > 200 meta) · BLOATED (> 3,500 tot or > 400 meta)
 ```
 
 ---

@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import pc from "picocolors";
 import { discoverSkills, type DiscoveredSkill } from "../parser.js";
@@ -10,7 +10,11 @@ import {
   type SecurityFinding,
   type SecuritySeverity,
 } from "../security/rules.js";
+import { generateSarifReport } from "../security/sarif.js";
+import { ensureDir } from "../utils/fs.js";
 import { ICONS } from "../utils/icons.js";
+
+export type ScanOutputFormat = "text" | "json" | "sarif";
 
 export type ScanVerdict = "SAFE" | "WARN" | "DANGER";
 
@@ -50,9 +54,31 @@ export interface ScanSkillOptions {
 
 export interface ScanOptions {
   cwd?: string;
+  format?: string;
+  output?: string;
   json?: boolean;
   failOn?: string;
   silent?: boolean;
+}
+
+export function parseScanFormat(
+  format?: string,
+  jsonFlag?: boolean
+): ScanOutputFormat {
+  if (format !== undefined) {
+    const normalized = format.trim().toLowerCase();
+    if (
+      normalized === "text" ||
+      normalized === "json" ||
+      normalized === "sarif"
+    ) {
+      return normalized;
+    }
+    throw new Error(
+      `Invalid --format value "${format}". Expected one of: text, json, sarif.`
+    );
+  }
+  return jsonFlag ? "json" : "text";
 }
 
 const BINARY_EXTENSIONS = new Set([
@@ -275,6 +301,7 @@ export async function scanDirectory(
   options: ScanOptions = {}
 ): Promise<ScanSummary> {
   const cwd = path.resolve(options.cwd ?? process.cwd());
+  const format = parseScanFormat(options.format, options.json);
   const { config } = await loadConfig(cwd);
   const failOn = parseSeverityThreshold(
     options.failOn ?? config.scan?.failOn ?? "high"
@@ -323,15 +350,82 @@ export async function scanDirectory(
     results,
   };
 
-  if (!options.silent) {
-    if (options.json) {
-      console.log(JSON.stringify(summary, null, 2));
+  let serializedReport: string | undefined;
+  if (format === "json") {
+    serializedReport = JSON.stringify(summary, null, 2);
+  } else if (format === "sarif") {
+    serializedReport = JSON.stringify(generateSarifReport(summary), null, 2);
+  }
+
+  if (options.output) {
+    const outputAbs = path.resolve(cwd, options.output);
+    await ensureDir(path.dirname(outputAbs));
+    const fileContent =
+      serializedReport !== undefined
+        ? `${serializedReport}\n`
+        : `${formatPlainScanSummary(summary)}\n`;
+    await writeFile(outputAbs, fileContent, "utf8");
+
+    if (!options.silent) {
+      const label =
+        format === "sarif"
+          ? "SARIF 2.1.0"
+          : format === "json"
+            ? "JSON"
+            : "text";
+      const totalFindings =
+        summary.counts.CRITICAL +
+        summary.counts.HIGH +
+        summary.counts.MEDIUM +
+        summary.counts.LOW;
+      console.log(
+        `${ICONS.success} Wrote ${label} scan report to ${pc.cyan(options.output)} ${pc.dim(`(${totalFindings} finding${totalFindings === 1 ? "" : "s"})`)}`
+      );
+    }
+  } else if (!options.silent) {
+    if (serializedReport !== undefined) {
+      console.log(serializedReport);
     } else {
       printScanSummary(summary);
     }
   }
 
   return summary;
+}
+
+function formatPlainScanSummary(summary: ScanSummary): string {
+  const lines: string[] = [
+    `skillguard scan · auditing ${summary.directory} (${summary.totalSkills} skill${summary.totalSkills === 1 ? "" : "s"} · ${summary.totalFilesScanned} file${summary.totalFilesScanned === 1 ? "" : "s"})`,
+    "",
+  ];
+
+  for (const result of summary.results) {
+    const findingCount = result.findings.length;
+    lines.push(
+      `  ${result.verdict} ${result.skill} (${result.filesScanned} file${result.filesScanned === 1 ? "" : "s"}, ${findingCount} finding${findingCount === 1 ? "" : "s"})`
+    );
+    for (const finding of result.findings) {
+      lines.push(
+        `    ${finding.severity} ${finding.file}:${finding.line} [${finding.ruleId}]`
+      );
+      lines.push(`      ${finding.message}`);
+      lines.push(`      > ${finding.snippet}`);
+    }
+  }
+
+  lines.push("");
+  const failNote = summary.shouldFail
+    ? ` (exceeds --fail-on ${summary.failOn.toLowerCase()})`
+    : "";
+  lines.push(
+    `Verdict: ${summary.verdict} · ${summary.counts.CRITICAL} critical · ${summary.counts.HIGH} high · ${summary.counts.MEDIUM} medium · ${summary.counts.LOW} low${failNote}`
+  );
+  if (summary.suppressedCount > 0) {
+    lines.push(
+      `${summary.suppressedCount} finding${summary.suppressedCount === 1 ? "" : "s"} suppressed via ignore rules`
+    );
+  }
+  return lines.join("\n");
 }
 
 function formatVerdictBadge(verdict: ScanVerdict): string {

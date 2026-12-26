@@ -1,0 +1,102 @@
+name: "skillguard Audit"
+description: "Scan, lint, and audit AI coding agent skills (SKILL.md) with optional SARIF 2.1.0 security reporting."
+author: "skillguard contributors"
+
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  directory:
+    description: "Directory containing skills to audit (default: .skills)"
+    required: false
+    default: ".skills"
+  fail-on:
+    description: "Fail the security scan at or above severity: critical, high, medium, or low"
+    required: false
+    default: "high"
+  lint:
+    description: "Run skillguard lint against the skills directory"
+    required: false
+    default: "true"
+  budget:
+    description: "Run skillguard budget against the skills directory"
+    required: false
+    default: "true"
+  sarif-file:
+    description: "Optional output path for a SARIF 2.1.0 report (e.g. skillguard.sarif)"
+    required: false
+    default: ""
+  node-version:
+    description: "Node.js version used to run skillguard"
+    required: false
+    default: "20"
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 report, if sarif-file input was provided"
+    value: ${{ steps.scan.outputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Build skillguard CLI
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "$ACTION_PATH/dist/cli.js" ] || [ ! -d "$ACTION_PATH/node_modules" ]; then
+          (
+            cd "$ACTION_PATH"
+            npm ci --no-audit --no-fund
+            npm run build
+          )
+        fi
+
+    - name: Run skillguard scan
+      id: scan
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        TARGET_DIR: ${{ inputs.directory }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        set +e
+        if [ -n "$SARIF_FILE" ]; then
+          node "$ACTION_PATH/dist/cli.js" scan "$TARGET_DIR" --fail-on "$FAIL_ON" --format sarif --output "$SARIF_FILE"
+          SCAN_EXIT=$?
+          if [ -f "$SARIF_FILE" ]; then
+            echo "sarif-file=$SARIF_FILE" >> "$GITHUB_OUTPUT"
+          fi
+        else
+          node "$ACTION_PATH/dist/cli.js" scan "$TARGET_DIR" --fail-on "$FAIL_ON"
+          SCAN_EXIT=$?
+        fi
+        exit $SCAN_EXIT
+
+    - name: Run skillguard lint
+      if: inputs.lint == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        TARGET_DIR: ${{ inputs.directory }}
+      run: |
+        set -euo pipefail
+        node "$ACTION_PATH/dist/cli.js" lint "$TARGET_DIR"
+
+    - name: Run skillguard budget
+      if: inputs.budget == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        TARGET_DIR: ${{ inputs.directory }}
+      run: |
+        set -euo pipefail
+        node "$ACTION_PATH/dist/cli.js" budget "$TARGET_DIR"

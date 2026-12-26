@@ -3,12 +3,14 @@ import pc from "picocolors";
 import pkg from "../package.json";
 import { addSkills } from "./commands/add.js";
 import { budgetDirectory } from "./commands/budget.js";
+import { getHookStatus, installHook, uninstallHook } from "./commands/hook.js";
 import { importSkills } from "./commands/import.js";
 import { initSkill } from "./commands/init.js";
 import { lintDirectory } from "./commands/lint.js";
 import { scanDirectory } from "./commands/scan.js";
 import { checkStatus } from "./commands/status.js";
 import { syncSkills } from "./commands/sync.js";
+import { watchSkills } from "./commands/watch.js";
 import { ALL_AGENT_IDS } from "./registry.js";
 import { ICONS } from "./utils/icons.js";
 
@@ -188,14 +190,29 @@ program
     "--fail-on <severity>",
     "Exit with code 1 if findings meet or exceed severity (critical, high, medium, low; default: high or config)"
   )
-  .option("--json", "Output security scan report as JSON")
+  .option(
+    "-f, --format <format>",
+    "Output format: text, json, or sarif (default: text)"
+  )
+  .option(
+    "-o, --output <file>",
+    "Write scan report to a file (e.g. skillguard.sarif)"
+  )
+  .option("--json", "Output security scan report as JSON (alias for --format json)")
   .action(
     async (
       dir: string | undefined,
-      opts: { failOn?: string; json?: boolean }
+      opts: {
+        failOn?: string;
+        format?: string;
+        output?: string;
+        json?: boolean;
+      }
     ) => {
       const summary = await scanDirectory(dir, {
         failOn: opts.failOn,
+        format: opts.format,
+        output: opts.output,
         json: opts.json,
       });
       if (summary.shouldFail) {
@@ -254,6 +271,104 @@ program
       if (summary.shouldFail) {
         process.exitCode = 1;
       }
+    }
+  );
+
+const hookCommand = program
+  .command("hook")
+  .description("Manage Git pre-commit hooks for automatic skill auditing");
+
+hookCommand
+  .command("install")
+  .description("Install a managed skillguard pre-commit hook into .git/hooks")
+  .option("--skip-lint", "Only run skillguard scan in the hook (skip lint)")
+  .option(
+    "-f, --force",
+    "Overwrite an existing pre-commit hook or refresh the managed block"
+  )
+  .action(async (opts: { skipLint?: boolean; force?: boolean }) => {
+    await installHook({
+      skipLint: opts.skipLint,
+      force: opts.force,
+    });
+  });
+
+hookCommand
+  .command("uninstall")
+  .description("Remove the managed skillguard block from .git/hooks/pre-commit")
+  .action(async () => {
+    await uninstallHook();
+  });
+
+hookCommand
+  .command("status")
+  .description("Show whether the Git pre-commit hook is installed and active")
+  .option("--json", "Output hook status as JSON")
+  .action(async (opts: { json?: boolean }) => {
+    await getHookStatus({ json: opts.json });
+  });
+
+program
+  .command("watch")
+  .description(
+    "Watch the skills directory and run scan, lint, and sync on file changes"
+  )
+  .argument("[dir]", "Directory containing skills (default: sourceDir from config or .skills)")
+  .option("-s, --source <dir>", "Source skills directory (overrides skillguard.json)")
+  .option(
+    "--fail-on <severity>",
+    "Severity threshold for scan reporting (critical, high, medium, low)"
+  )
+  .option("--no-sync", "Disable automatic skillguard sync after changes")
+  .option(
+    "-a, --agents <list>",
+    `Comma-separated target agents for sync (${ALL_AGENT_IDS.join(", ")})`
+  )
+  .option("--all", "Sync to all supported coding agents")
+  .option(
+    "--include-optional",
+    "Also sync optional secondary directories during watch"
+  )
+  .option("--copy", "Copy files instead of creating symlinks/junctions during sync")
+  .option("--clean", "Remove stale synced links during sync")
+  .option("--debounce <ms>", "Debounce delay in milliseconds (default: 250)")
+  .action(
+    async (
+      dir: string | undefined,
+      opts: {
+        source?: string;
+        failOn?: string;
+        sync?: boolean;
+        agents?: string;
+        all?: boolean;
+        includeOptional?: boolean;
+        copy?: boolean;
+        clean?: boolean;
+        debounce?: string;
+      }
+    ) => {
+      let debounceMs: number | undefined;
+      if (opts.debounce !== undefined) {
+        const parsed = Number(opts.debounce);
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          throw new Error(
+            `Invalid --debounce value "${opts.debounce}". Expected a non-negative number of milliseconds.`
+          );
+        }
+        debounceMs = parsed;
+      }
+
+      await watchSkills(dir, {
+        source: opts.source,
+        failOn: opts.failOn,
+        sync: opts.sync,
+        agents: opts.agents ? [opts.agents] : undefined,
+        all: opts.all,
+        includeOptional: opts.includeOptional,
+        copy: opts.copy,
+        clean: opts.clean,
+        debounceMs,
+      });
     }
   );
 

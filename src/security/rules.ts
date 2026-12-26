@@ -179,6 +179,31 @@ export const LINE_SECURITY_RULES: readonly LineSecurityRule[] = [
   },
 ];
 
+export interface SecurityRuleInfo {
+  id: string;
+  category: SecurityCategory;
+  severity: SecuritySeverity;
+  message: string;
+}
+
+export const CRED_ENV_EXFILTRATION_RULE: SecurityRuleInfo = {
+  id: "CRED_ENV_EXFILTRATION",
+  category: "credential-exfiltration",
+  severity: "CRITICAL",
+  message:
+    "Potential secret or environment variable exfiltration combined with an outbound network call.",
+};
+
+export const ALL_SECURITY_RULE_INFO: readonly SecurityRuleInfo[] = [
+  ...LINE_SECURITY_RULES.map(({ id, category, severity, message }) => ({
+    id,
+    category,
+    severity,
+    message,
+  })),
+  CRED_ENV_EXFILTRATION_RULE,
+];
+
 // Patterns for secret/environment variable access + outbound network exfiltration
 const SECRET_ENV_PATTERN =
   /(?:\bprocess\.env\b|\bos\.environ\b|\bprintenv\b|\bAWS_SECRET(?:_ACCESS_KEY)?\b|\bAWS_ACCESS_KEY_ID\b|\bGITHUB_TOKEN\b|\bGH_TOKEN\b|\bOPENAI_API_KEY\b|\bANTHROPIC_API_KEY\b|\bSECRET_KEY\b|\bAPI_KEY\b|\$\(\s*cat\s+[^\n)]*\.env\b|@[^\s]*\.env\b|['"`]\.env(?:\.[a-zA-Z0-9_-]+)?['"`])/i;
