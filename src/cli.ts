@@ -507,15 +507,26 @@ hookCommand
   .description("Install a managed skillguard pre-commit hook into .git/hooks")
   .option("--skip-lint", "Only run skillguard scan in the hook (skip lint)")
   .option(
-    "-f, --force",
-    "Overwrite an existing pre-commit hook or refresh the managed block"
+    "--no-ignore",
+    "Ignore inline skillguard-ignore directives during pre-commit scans"
   )
-  .action(async (opts: { skipLint?: boolean; force?: boolean }) => {
-    await installHook({
-      skipLint: opts.skipLint,
-      force: opts.force,
-    });
-  });
+  .option(
+    "-f, --force",
+    "Overwrite an existing pre-commit hook (after creating a backup) or refresh the managed block"
+  )
+  .action(
+    async (opts: {
+      skipLint?: boolean;
+      ignore?: boolean;
+      force?: boolean;
+    }) => {
+      await installHook({
+        skipLint: opts.skipLint,
+        noIgnore: opts.ignore === false,
+        force: opts.force,
+      });
+    }
+  );
 
 hookCommand
   .command("uninstall")
@@ -543,6 +554,10 @@ program
     "--fail-on <severity>",
     "Severity threshold for scan reporting (critical, high, medium, low)"
   )
+  .option(
+    "--no-ignore",
+    "Ignore inline skillguard-ignore directives during watch scans"
+  )
   .option("--no-sync", "Disable automatic skillguard sync after changes")
   .option(
     "-a, --agents <list>",
@@ -562,6 +577,7 @@ program
       opts: {
         source?: string;
         failOn?: string;
+        ignore?: boolean;
         sync?: boolean;
         agents?: string;
         all?: boolean;
@@ -585,6 +601,7 @@ program
       await watchSkills(dir, {
         source: opts.source,
         failOn: opts.failOn,
+        ignoreInlineDirectives: opts.ignore === false,
         sync: opts.sync,
         agents: opts.agents ? [opts.agents] : undefined,
         all: opts.all,

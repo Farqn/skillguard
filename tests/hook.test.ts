@@ -307,4 +307,22 @@ describe("skillguard hook", () => {
     ).rejects.toThrow(/non-shell|python3/i);
     expect(await readFile(pyHookPath, "utf8")).toBe(pyScript);
   });
+
+  it("supports --no-ignore in hook install and buildManagedHookBlock", async () => {
+    const strictBlock = buildManagedHookBlock({
+      skillsDir: ".skills",
+      noIgnore: true,
+    });
+    expect(strictBlock).toContain('_sg_run scan --no-ignore "$_sg_target"');
+
+    const repo = await createMockRepo(true);
+    const res = await installHook({
+      cwd: repo,
+      noIgnore: true,
+      silent: true,
+    });
+    expect(res.noIgnore).toBe(true);
+    const content = await readFile(res.hookPath, "utf8");
+    expect(content).toContain("--no-ignore");
+  });
 });

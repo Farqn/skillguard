@@ -15,6 +15,10 @@ inputs:
     description: "Fail the security scan at or above severity: critical, high, medium, or low"
     required: false
     default: "high"
+  no-ignore:
+    description: "Ignore inline skillguard-ignore directives during CI scans (recommended for repositories accepting external PRs)"
+    required: false
+    default: "false"
   lint:
     description: "Run skillguard lint against the skills directory"
     required: false
@@ -78,22 +82,27 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         TARGET_DIR: ${{ inputs.directory }}
         FAIL_ON: ${{ inputs.fail-on }}
+        NO_IGNORE: ${{ inputs.no-ignore }}
         SARIF_FILE: ${{ inputs.sarif-file }}
         STEP_SUMMARY: ${{ inputs.step-summary }}
       run: |
         set +e
+        SCAN_ARGS=(scan "$TARGET_DIR" --fail-on "$FAIL_ON")
+        if [ "$NO_IGNORE" = "true" ]; then
+          SCAN_ARGS+=(--no-ignore)
+        fi
         if [ -n "$SARIF_FILE" ]; then
-          node "$ACTION_PATH/dist/cli.js" scan "$TARGET_DIR" --fail-on "$FAIL_ON" --format sarif --output "$SARIF_FILE"
+          node "$ACTION_PATH/dist/cli.js" "${SCAN_ARGS[@]}" --format sarif --output "$SARIF_FILE"
           SCAN_EXIT=$?
           if [ -f "$SARIF_FILE" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
             printf 'sarif-file=%s\n' "$SARIF_FILE" >> "$GITHUB_OUTPUT"
           fi
         else
-          node "$ACTION_PATH/dist/cli.js" scan "$TARGET_DIR" --fail-on "$FAIL_ON"
+          node "$ACTION_PATH/dist/cli.js" "${SCAN_ARGS[@]}"
           SCAN_EXIT=$?
         fi
         if [ "$STEP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          node "$ACTION_PATH/dist/cli.js" scan "$TARGET_DIR" --fail-on "$FAIL_ON" --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+          node "$ACTION_PATH/dist/cli.js" "${SCAN_ARGS[@]}" --format markdown >> "$GITHUB_STEP_SUMMARY" || true
           printf '\n' >> "$GITHUB_STEP_SUMMARY" || true
         fi
         exit $SCAN_EXIT

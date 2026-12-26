@@ -25,6 +25,7 @@ export interface HookInstallOptions {
   cwd?: string;
   force?: boolean;
   skipLint?: boolean;
+  noIgnore?: boolean;
   silent?: boolean;
 }
 
@@ -33,6 +34,7 @@ export interface HookInstallResult {
   hookPath: string;
   skillsDir: string;
   skipLint: boolean;
+  noIgnore?: boolean;
   backupPath?: string;
 }
 
@@ -171,11 +173,15 @@ export async function locateGitHooks(
 export function buildManagedHookBlock(options: {
   skillsDir: string;
   skipLint?: boolean;
+  noIgnore?: boolean;
 }): string {
   const normalizedDir = normalizeRelativeDir(options.skillsDir) || ".skills";
   const escapedDir = escapePosixSingleQuoted(normalizedDir);
 
-  const auditCommands = ['    _sg_run scan "$_sg_target" || _sg_status=1'];
+  const scanCommand = options.noIgnore
+    ? '    _sg_run scan --no-ignore "$_sg_target" || _sg_status=1'
+    : '    _sg_run scan "$_sg_target" || _sg_status=1';
+  const auditCommands = [scanCommand];
   if (!options.skipLint) {
     auditCommands.push('    _sg_run lint "$_sg_target" || _sg_status=1');
   }
@@ -424,8 +430,9 @@ export async function installHook(
   const { config } = await loadConfig(cwd);
   const skillsDir = normalizeRelativeDir(config.sourceDir) || ".skills";
   const skipLint = Boolean(options.skipLint);
+  const noIgnore = Boolean(options.noIgnore);
   const force = Boolean(options.force);
-  const block = buildManagedHookBlock({ skillsDir, skipLint });
+  const block = buildManagedHookBlock({ skillsDir, skipLint, noIgnore });
 
   await ensureDir(git.hooksDir);
 
@@ -492,6 +499,7 @@ export async function installHook(
     hookPath: git.preCommitPath,
     skillsDir,
     skipLint,
+    ...(noIgnore ? { noIgnore: true } : {}),
     ...(backupPath ? { backupPath } : {}),
   };
 

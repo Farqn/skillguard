@@ -25,6 +25,7 @@ export interface WatchOptions {
   cwd?: string;
   source?: string;
   failOn?: string;
+  ignoreInlineDirectives?: boolean;
   sync?: boolean;
   agents?: string[];
   all?: boolean;
@@ -247,6 +248,7 @@ export async function startWatch(
       scanResult = await scanDirectory(targetDirRel, {
         cwd,
         failOn: options.failOn,
+        ignoreInlineDirectives: Boolean(options.ignoreInlineDirectives),
         silent,
       });
     } catch (err) {
