@@ -21,7 +21,14 @@ import {
   SEVERITY_RANK,
   type SecuritySeverity,
 } from "../security/rules.js";
-import { copyDirectorySafe, ensureDir, pathExists, removeEntry } from "../utils/fs.js";
+import {
+  copyDirectorySafe,
+  ensureDir,
+  findDirectoriesNamed,
+  INSTALL_SKIPPED_DIRS,
+  pathExists,
+  removeEntry,
+} from "../utils/fs.js";
 import {
   parseSkillSource,
   stageSourceToTemp,
@@ -69,6 +76,7 @@ export interface AddSummary {
   shouldFail: boolean;
   lockfileUpdated: boolean;
   installed: string[];
+  warnings?: string[];
   audits: StagedSkillAudit[];
 }
 
@@ -178,9 +186,31 @@ export async function addSkills(
     }
 
     // Path traversal and escaping symlink guard on every candidate
+    const warnings: string[] = [];
+    const nodeModulesSet = new Set(["node_modules"]);
     for (const candidate of selected) {
       validateSkillNameSafe(candidate.name);
       await validateNoEscapingSymlinks(candidate.skillDir);
+
+      const relSkill = path
+        .relative(staged.stagedTargetDir, candidate.skillDir)
+        .replace(/\\/g, "/");
+      const fromLocalStaging = (staged.skippedNodeModulesPaths ?? []).filter(
+        (p) =>
+          relSkill === "" ||
+          relSkill === "." ||
+          p === `${relSkill}/node_modules` ||
+          p.startsWith(`${relSkill}/`)
+      );
+      const fromStagedTree = await findDirectoriesNamed(
+        candidate.skillDir,
+        nodeModulesSet
+      );
+      if (fromLocalStaging.length > 0 || fromStagedTree.length > 0) {
+        warnings.push(
+          `Source for skill "${candidate.name}" contains node_modules/ which is excluded from scanning and installation.`
+        );
+      }
     }
 
     // Audit staged skills with scan, lint, and budget engines
@@ -225,6 +255,7 @@ export async function addSkills(
         shouldFail: true,
         lockfileUpdated: false,
         installed: [],
+        ...(warnings.length > 0 ? { warnings } : {}),
         audits,
       };
 
@@ -272,7 +303,9 @@ export async function addSkills(
         if (await pathExists(targetSkillDir)) {
           await removeEntry(targetSkillDir);
         }
-        await copyDirectorySafe(candidate.skillDir, targetSkillDir);
+        await copyDirectorySafe(candidate.skillDir, targetSkillDir, {
+          skipNames: INSTALL_SKIPPED_DIRS,
+        });
         installed.push(candidate.name);
         installedDiscovered.push({
           name: candidate.name,
@@ -340,6 +373,7 @@ export async function addSkills(
       shouldFail: false,
       lockfileUpdated,
       installed,
+      ...(warnings.length > 0 ? { warnings } : {}),
       audits,
     };
 
@@ -451,6 +485,11 @@ function printAddSummary(summary: AddSummary): void {
     console.log(
       `${ICONS.warning} ${pc.yellow(`${totalInlineDirectives} inline skillguard-ignore directive${totalInlineDirectives === 1 ? "" : "s"} detected in staged source and ignored`)}`
     );
+  }
+  if (summary.warnings && summary.warnings.length > 0) {
+    for (const warning of summary.warnings) {
+      console.log(`${ICONS.warning} ${pc.yellow(warning)}`);
+    }
   }
 
   if (summary.blocked) {

@@ -7,7 +7,12 @@ import {
   parseSkillSource,
   validateSkillNameSafe,
 } from "../src/utils/fetch-source.js";
-import { pathExists } from "../src/utils/fs.js";
+import {
+  copyDirectorySafe,
+  INSTALL_SKIPPED_DIRS,
+  pathExists,
+  replaceDirectoryAtomically,
+} from "../src/utils/fs.js";
 
 const tempDirs: string[] = [];
 
@@ -333,5 +338,62 @@ describe("skillguard add (offline local fixtures)", () => {
       // Temp dir must still be cleaned up on security error
       expect(await pathExists(stagedTempDir)).toBe(false);
     }
+  });
+
+  it("excludes node_modules and .git during add/update installation and warns when source contains node_modules", async () => {
+    const projectDir = await createTempDir("sg-proj-nm-");
+    const sourceDir = await createTempDir("sg-src-nm-");
+    await writeSkillFixture(sourceDir, "nm-skill", "# Clean skill\nSafe.", {
+      "node_modules/x.sh": "#!/bin/sh\necho hidden-payload\n",
+    });
+
+    // 1. replaceDirectoryAtomically (used by update) and copyDirectorySafe with INSTALL_SKIPPED_DIRS
+    //    must never copy node_modules or .git
+    const srcSkillDir = path.join(sourceDir, "nm-skill");
+    await mkdir(path.join(srcSkillDir, ".git"), { recursive: true });
+    await writeFile(
+      path.join(srcSkillDir, ".git", "HEAD"),
+      "ref: refs/heads/main\n",
+      "utf8"
+    );
+
+    const atomicDest = path.join(projectDir, "atomic-dest");
+    await replaceDirectoryAtomically(srcSkillDir, atomicDest);
+    expect(await pathExists(path.join(atomicDest, "SKILL.md"))).toBe(true);
+    expect(await pathExists(path.join(atomicDest, "node_modules", "x.sh"))).toBe(
+      false
+    );
+    expect(await pathExists(path.join(atomicDest, ".git"))).toBe(false);
+
+    const copyDest = path.join(projectDir, "copy-dest");
+    await copyDirectorySafe(srcSkillDir, copyDest, {
+      skipNames: INSTALL_SKIPPED_DIRS,
+    });
+    expect(await pathExists(path.join(copyDest, "SKILL.md"))).toBe(true);
+    expect(await pathExists(path.join(copyDest, "node_modules", "x.sh"))).toBe(
+      false
+    );
+    expect(await pathExists(path.join(copyDest, ".git"))).toBe(false);
+
+    // 2. addSkills must exclude node_modules/x.sh and .git and emit a warning
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const localSummary = await addSkills(sourceDir, {
+      cwd: projectDir,
+    });
+    expect(localSummary.installed).toEqual(["nm-skill"]);
+    expect(
+      await pathExists(
+        path.join(projectDir, ".skills", "nm-skill", "node_modules", "x.sh")
+      )
+    ).toBe(false);
+    expect(
+      await pathExists(path.join(projectDir, ".skills", "nm-skill", ".git"))
+    ).toBe(false);
+    expect(
+      localSummary.warnings?.some((w) => /node_modules/i.test(w))
+    ).toBe(true);
+    expect(
+      logSpy.mock.calls.some((args) => /node_modules/i.test(String(args[0])))
+    ).toBe(true);
   });
 });

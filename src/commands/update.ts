@@ -25,6 +25,8 @@ import {
   validateSkillNameSafe,
 } from "../utils/fetch-source.js";
 import {
+  findDirectoriesNamed,
+  INSTALL_SKIPPED_DIRS,
   normalizePathForCompare,
   pathExists,
   replaceDirectoryAtomically,
@@ -76,6 +78,7 @@ export interface SkillUpdateResult {
   lint?: SkillLintResult;
   budget?: SkillBudgetReport;
   forced?: boolean;
+  warnings?: string[];
   reason?: string;
 }
 
@@ -266,6 +269,27 @@ export async function updateSkills(
       validateSkillNameSafe(match.name);
       await validateNoEscapingSymlinks(match.skillDir);
 
+      const candidateWarnings: string[] = [];
+      const relMatch = path
+        .relative(staged.stagedTargetDir, match.skillDir)
+        .replace(/\\/g, "/");
+      const fromLocalStaging = (staged.skippedNodeModulesPaths ?? []).filter(
+        (p) =>
+          relMatch === "" ||
+          relMatch === "." ||
+          p === `${relMatch}/node_modules` ||
+          p.startsWith(`${relMatch}/`)
+      );
+      const fromStagedTree = await findDirectoriesNamed(
+        match.skillDir,
+        new Set(["node_modules"])
+      );
+      if (fromLocalStaging.length > 0 || fromStagedTree.length > 0) {
+        candidateWarnings.push(
+          `Upstream source for skill "${name}" contains node_modules/ which is excluded from scanning and installation.`
+        );
+      }
+
       const stagedIntegrity = await computeSkillIntegrity(match.skillDir);
       const installedExists = await pathExists(installedDir);
       const installedIntegrity = installedExists
@@ -294,6 +318,7 @@ export async function updateSkills(
           newIntegrity: stagedIntegrity.integrity,
           ...(source.ref ? { previousRef: source.ref } : {}),
           ...(newRef ? { newRef } : {}),
+          ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
         });
         continue;
       }
@@ -330,6 +355,7 @@ export async function updateSkills(
           lint,
           budget,
           forced: false,
+          ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
           reason: `Upstream update contains security findings at or above --fail-on ${failOn.toLowerCase()}.`,
         });
         continue;
@@ -351,11 +377,14 @@ export async function updateSkills(
           lint,
           budget,
           forced: blockedByScan && force,
+          ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
         });
         continue;
       }
 
-      await replaceDirectoryAtomically(match.skillDir, installedDir);
+      await replaceDirectoryAtomically(match.skillDir, installedDir, {
+        skipNames: INSTALL_SKIPPED_DIRS,
+      });
 
       const now = new Date().toISOString();
       const nextSource: SkillLockSource = {
@@ -387,6 +416,7 @@ export async function updateSkills(
         lint,
         budget,
         forced: blockedByScan && force,
+        ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
       });
     } finally {
       await staged.cleanup();
@@ -567,6 +597,12 @@ function printUpdateSummary(summary: UpdateSummary): void {
         console.log(
           `           ${icon} ${pc.dim(`[lint:${diag.rule}]`)} ${diag.message}`
         );
+      }
+    }
+
+    if (item.warnings && item.warnings.length > 0) {
+      for (const warning of item.warnings) {
+        console.log(`           ${ICONS.warning} ${pc.yellow(warning)}`);
       }
     }
 

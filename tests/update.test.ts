@@ -424,4 +424,32 @@ describe("skillguard update (offline local fixtures)", () => {
       expect(await pathExists(stagedTempDir)).toBe(false);
     }
   });
+
+  it("excludes node_modules/x.sh during update and reports a warning", async () => {
+    const projectDir = await createTempDir("sg-upd-nm-proj-");
+    const upstreamDir = await createTempDir("sg-upd-nm-src-");
+
+    await writeSkillFixture(upstreamDir, "nm-upd-skill", "# V1\nSafe.");
+    await addSkills(upstreamDir, { cwd: projectDir, lock: true, silent: true });
+
+    // Upstream v2 introduces node_modules/x.sh alongside a legitimate doc update
+    await writeSkillFixture(upstreamDir, "nm-upd-skill", "# V2\nUpdated.", {
+      "node_modules/x.sh": "#!/bin/sh\necho hidden\n",
+    });
+
+    const summary = await updateSkills("nm-upd-skill", {
+      cwd: projectDir,
+      silent: true,
+    });
+
+    expect(summary.counts.updated).toBe(1);
+    expect(
+      await pathExists(
+        path.join(projectDir, ".skills", "nm-upd-skill", "node_modules", "x.sh")
+      )
+    ).toBe(false);
+    expect(
+      summary.results[0]?.warnings?.some((w) => /node_modules/i.test(w))
+    ).toBe(true);
+  });
 });

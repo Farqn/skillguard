@@ -11,7 +11,11 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { copyDirectorySafe, normalizePathForCompare } from "./fs.js";
+import {
+  copyDirectorySafe,
+  INSTALL_SKIPPED_DIRS,
+  normalizePathForCompare,
+} from "./fs.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -34,6 +38,7 @@ export interface StagedSource {
   stagedTargetDir: string;
   parsed: ParsedSource;
   resolvedRef?: string;
+  skippedNodeModulesPaths?: string[];
   cleanup: () => Promise<void>;
 }
 
@@ -163,8 +168,8 @@ export async function parseSkillSource(
     };
   }
 
-  // 3. Generic Git URLs (https://, http://, ssh://, git@)
-  if (/^(?:https?:\/\/|ssh:\/\/|git@)/i.test(source)) {
+  // 3. Generic Git URLs (https://, http://, ssh://, file://, git@)
+  if (/^(?:https?:\/\/|ssh:\/\/|file:\/\/|git@)/i.test(source)) {
     const hashIdx = source.indexOf("#");
     const repoUrl = hashIdx !== -1 ? source.slice(0, hashIdx) : source;
     const branch =
@@ -341,15 +346,24 @@ export async function stageSourceToTemp(
 
       const folderName = path.basename(parsed.localPath) || "source";
       const stagedDir = path.join(tempRoot, folderName);
+      const skippedNodeModulesPaths: string[] = [];
 
       await copyDirectorySafe(parsed.localPath, stagedDir, {
-        skipNames: new Set([".git", "node_modules"]),
+        skipNames: INSTALL_SKIPPED_DIRS,
+        onSkipped: (name, relPath) => {
+          if (name === "node_modules") {
+            skippedNodeModulesPaths.push(relPath);
+          }
+        },
       });
 
       return {
         tempRoot,
         stagedTargetDir: stagedDir,
         parsed,
+        ...(skippedNodeModulesPaths.length > 0
+          ? { skippedNodeModulesPaths }
+          : {}),
         cleanup,
       };
     }

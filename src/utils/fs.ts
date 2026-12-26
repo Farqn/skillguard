@@ -23,6 +23,10 @@ export type SyncAction = "linked" | "copied" | "updated" | "skipped" | "conflict
 
 export const SYNC_MANIFEST_FILENAME = ".skillguard-sync.json";
 export const SYNC_BACKUP_DIRNAME = ".skillguard-backups";
+export const INSTALL_SKIPPED_DIRS: ReadonlySet<string> = new Set([
+  ".git",
+  "node_modules",
+]);
 
 export interface LinkOrCopyResult {
   action: SyncAction;
@@ -110,7 +114,10 @@ export async function resolveSymlinkTarget(
 export async function copyDirectorySafe(
   srcDir: string,
   destDir: string,
-  options: { skipNames?: ReadonlySet<string> } = {}
+  options: {
+    skipNames?: ReadonlySet<string>;
+    onSkipped?: (name: string, relPath: string) => void;
+  } = {}
 ): Promise<void> {
   const absSrc = path.resolve(srcDir);
   const absDest = path.resolve(destDir);
@@ -120,6 +127,7 @@ export async function copyDirectorySafe(
   );
   const normSrcRoot = normalizePathForCompare(realSrcRoot);
   const skipNames = options.skipNames;
+  const onSkipped = options.onSkipped;
 
   interface PendingSymlink {
     destEntry: string;
@@ -137,11 +145,15 @@ export async function copyDirectorySafe(
     const entries = await readdir(currentSrc, { withFileTypes: true });
 
     for (const entry of entries) {
+      const srcEntry = path.join(currentSrc, entry.name);
       if (skipNames?.has(entry.name)) {
+        if (onSkipped) {
+          const rel = path.relative(absSrc, srcEntry).replace(/\\/g, "/");
+          onSkipped(entry.name, rel);
+        }
         continue;
       }
 
-      const srcEntry = path.join(currentSrc, entry.name);
       const destEntry = path.join(currentDest, entry.name);
       const stats = await lstat(srcEntry);
 
@@ -239,13 +251,53 @@ export async function copyDirectorySafe(
 }
 
 /**
+ * Recursively finds directories whose basename matches `targetNames`,
+ * returning their POSIX paths relative to `rootDir`.
+ */
+export async function findDirectoriesNamed(
+  rootDir: string,
+  targetNames: ReadonlySet<string>
+): Promise<string[]> {
+  const absRoot = path.resolve(rootDir);
+  const matches: string[] = [];
+
+  async function walk(currentDir: string): Promise<void> {
+    let entries;
+    try {
+      entries = await readdir(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      const fullPath = path.join(currentDir, entry.name);
+      if (targetNames.has(entry.name)) {
+        matches.push(path.relative(absRoot, fullPath).replace(/\\/g, "/"));
+        continue;
+      }
+      if (entry.isDirectory() && !INSTALL_SKIPPED_DIRS.has(entry.name)) {
+        await walk(fullPath);
+      }
+    }
+  }
+
+  await walk(absRoot);
+  matches.sort(compareCodeUnit);
+  return matches;
+}
+
+/**
  * Atomically replaces `destDir` with the contents of `srcDir` by staging a copy
  * on the same filesystem as `destDir` and swapping directories via `rename`.
  * Restores the previous directory if the swap fails.
  */
 export async function replaceDirectoryAtomically(
   srcDir: string,
-  destDir: string
+  destDir: string,
+  options: { skipNames?: ReadonlySet<string> } = {}
 ): Promise<void> {
   const absSrc = path.resolve(srcDir);
   const absDest = path.resolve(destDir);
@@ -254,6 +306,7 @@ export async function replaceDirectoryAtomically(
   const nonce = `${Date.now()}-${randomBytes(4).toString("hex")}`;
   const stagingPath = path.join(parentDir, `.skillguard-tmp-${baseName}-${nonce}`);
   const backupPath = path.join(parentDir, `.skillguard-bak-${baseName}-${nonce}`);
+  const skipNames = options.skipNames ?? INSTALL_SKIPPED_DIRS;
 
   await ensureDir(parentDir);
 
@@ -261,7 +314,7 @@ export async function replaceDirectoryAtomically(
   let movedNewToDest = false;
 
   try {
-    await copyDirectorySafe(absSrc, stagingPath);
+    await copyDirectorySafe(absSrc, stagingPath, { skipNames });
 
     const existing = await lstatSafe(absDest);
     if (existing) {
