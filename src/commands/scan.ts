@@ -8,6 +8,7 @@ import {
   BINARY_OPAQUE_RULE,
   classifySkillFileType,
   compileCustomRules,
+  MEDIA_EXTENSION_MISMATCH_RULE,
   parseSeverityThreshold,
   scanFileContentWithMeta,
   SEVERITY_RANK,
@@ -268,9 +269,114 @@ function detectOpaqueBinaryMagic(buf: Buffer): string | null {
   return null;
 }
 
+function matchesAllowedMediaMagic(ext: string, buf: Buffer): boolean {
+  switch (ext) {
+    case ".png":
+      return (
+        buf.length >= 8 &&
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      );
+    case ".jpg":
+    case ".jpeg":
+      return (
+        buf.length >= 3 &&
+        buf[0] === 0xff &&
+        buf[1] === 0xd8 &&
+        buf[2] === 0xff
+      );
+    case ".gif":
+      return (
+        buf.length >= 6 &&
+        buf[0] === 0x47 &&
+        buf[1] === 0x49 &&
+        buf[2] === 0x46 &&
+        buf[3] === 0x38 &&
+        (buf[4] === 0x37 || buf[4] === 0x39) &&
+        buf[5] === 0x61
+      );
+    case ".webp":
+      return (
+        buf.length >= 12 &&
+        buf[0] === 0x52 &&
+        buf[1] === 0x49 &&
+        buf[2] === 0x46 &&
+        buf[3] === 0x46 &&
+        buf[8] === 0x57 &&
+        buf[9] === 0x45 &&
+        buf[10] === 0x42 &&
+        buf[11] === 0x50
+      );
+    case ".ico":
+      return (
+        buf.length >= 4 &&
+        buf[0] === 0x00 &&
+        buf[1] === 0x00 &&
+        (buf[2] === 0x01 || buf[2] === 0x02) &&
+        buf[3] === 0x00
+      );
+    case ".woff":
+      return (
+        buf.length >= 4 &&
+        buf[0] === 0x77 &&
+        buf[1] === 0x4f &&
+        buf[2] === 0x46 &&
+        buf[3] === 0x46
+      );
+    case ".woff2":
+      return (
+        buf.length >= 4 &&
+        buf[0] === 0x77 &&
+        buf[1] === 0x4f &&
+        buf[2] === 0x46 &&
+        buf[3] === 0x32
+      );
+    case ".ttf":
+      return (
+        buf.length >= 4 &&
+        ((buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00) ||
+          (buf[0] === 0x74 && buf[1] === 0x72 && buf[2] === 0x75 && buf[3] === 0x65) ||
+          (buf[0] === 0x74 && buf[1] === 0x79 && buf[2] === 0x70 && buf[3] === 0x31))
+      );
+    case ".otf":
+      return (
+        buf.length >= 4 &&
+        buf[0] === 0x4f &&
+        buf[1] === 0x54 &&
+        buf[2] === 0x54 &&
+        buf[3] === 0x4f
+      );
+    case ".mp3":
+      return (
+        (buf.length >= 3 &&
+          buf[0] === 0x49 &&
+          buf[1] === 0x44 &&
+          buf[2] === 0x33) ||
+        (buf.length >= 2 && buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0)
+      );
+    case ".mp4":
+      return (
+        buf.length >= 8 &&
+        buf[4] === 0x66 &&
+        buf[5] === 0x74 &&
+        buf[6] === 0x79 &&
+        buf[7] === 0x70
+      );
+    default:
+      return false;
+  }
+}
+
 type BinaryInspectionResult =
   | { kind: "text" }
   | { kind: "allowed-media" }
+  | { kind: "mismatched-media-text"; ext: string }
   | { kind: "executable"; reason: string }
   | { kind: "opaque"; reason: string };
 
@@ -288,7 +394,23 @@ function inspectBinaryFile(
   }
 
   if (ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
-    return { kind: "allowed-media" };
+    if (matchesAllowedMediaMagic(ext, buf)) {
+      return { kind: "allowed-media" };
+    }
+    const opaqueMagic = detectOpaqueBinaryMagic(buf);
+    if (opaqueMagic) {
+      return {
+        kind: "opaque",
+        reason: `${opaqueMagic} disguised with media extension (${ext})`,
+      };
+    }
+    if (isLikelyBinaryBuffer(buf)) {
+      return {
+        kind: "opaque",
+        reason: `file header does not match media extension (${ext})`,
+      };
+    }
+    return { kind: "mismatched-media-text", ext };
   }
 
   if (
@@ -486,8 +608,33 @@ export async function scanSkill(
     }
 
     filesScanned++;
+    if (binaryCheck.kind === "mismatched-media-text") {
+      const isSuppressed =
+        suppressAll ||
+        ignoreRulesSet.has(MEDIA_EXTENSION_MISMATCH_RULE.id.toUpperCase()) ||
+        ignoreRulesSet.has("*");
+      if (isSuppressed) {
+        suppressedCount++;
+      } else {
+        const finding: SecurityFinding = {
+          ruleId: MEDIA_EXTENSION_MISMATCH_RULE.id,
+          category: MEDIA_EXTENSION_MISMATCH_RULE.category,
+          severity: MEDIA_EXTENSION_MISMATCH_RULE.severity,
+          message: `File "${path.basename(filePath)}" has media extension (${binaryCheck.ext}) whose header bytes do not match; scanning contents as text.`,
+          file: relativeFile,
+          line: 1,
+          snippet: `${path.basename(filePath)} (mismatched ${binaryCheck.ext} header)`,
+        };
+        findings.push(finding);
+        counts[finding.severity]++;
+      }
+    }
+
     const content = buf.toString("utf8");
-    const fileType = classifySkillFileType(relInsideSkill);
+    const fileType =
+      binaryCheck.kind === "mismatched-media-text"
+        ? "script"
+        : classifySkillFileType(relInsideSkill);
 
     const {
       findings: fileFindings,

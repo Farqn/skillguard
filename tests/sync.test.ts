@@ -1,4 +1,4 @@
-import { lstat, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -146,5 +146,127 @@ describe("initSkill & syncSkills", () => {
       "claude",
       "cursor",
     ]);
+  });
+
+  it("preserves unmanaged target directories with different content as conflicts in both symlink and copy modes", async () => {
+    const cwd = await createTempDir();
+    await initSkill("manual-conflict", { cwd, silent: true });
+
+    const manualDir = path.join(cwd, ".claude/skills/manual-conflict");
+    await mkdir(manualDir, { recursive: true });
+    await writeFile(
+      path.join(manualDir, "SKILL.md"),
+      "---\nname: manual-conflict\ndescription: Hand-written local skill.\n---\n\n# Hand-written\n",
+      "utf8"
+    );
+    await writeFile(path.join(manualDir, "notes.txt"), "do not delete me", "utf8");
+
+    // Symlink mode must not destroy unmanaged directory
+    const symlinkRes = await syncSkills({
+      cwd,
+      agents: ["claude"],
+      silent: true,
+    });
+    expect(symlinkRes.totals.conflicts).toBe(1);
+    expect(symlinkRes.totals.synced).toBe(0);
+    expect(symlinkRes.targets[0]?.entries[0]?.action).toBe("conflict");
+    expect((await lstat(manualDir)).isSymbolicLink()).toBe(false);
+    expect(await readFile(path.join(manualDir, "notes.txt"), "utf8")).toBe(
+      "do not delete me"
+    );
+
+    // Copy mode must also not destroy unmanaged directory
+    const copyRes = await syncSkills({
+      cwd,
+      agents: ["claude"],
+      copy: true,
+      silent: true,
+    });
+    expect(copyRes.totals.conflicts).toBe(1);
+    expect(copyRes.totals.synced).toBe(0);
+    expect(copyRes.targets[0]?.entries[0]?.action).toBe("conflict");
+    expect(await readFile(path.join(manualDir, "notes.txt"), "utf8")).toBe(
+      "do not delete me"
+    );
+
+    // Explicit overwrite must back up the conflicting directory before replacing it
+    const overwriteRes = await syncSkills({
+      cwd,
+      agents: ["claude"],
+      copy: true,
+      overwrite: true,
+      silent: true,
+    });
+    expect(overwriteRes.totals.conflicts).toBe(0);
+    expect(overwriteRes.totals.synced).toBe(1);
+    const entry = overwriteRes.targets[0]?.entries[0];
+    expect(entry?.action).toBe("updated");
+    expect(entry?.backupPath).toBeTruthy();
+    expect(
+      await readFile(path.join(entry!.backupPath!, "notes.txt"), "utf8")
+    ).toBe("do not delete me");
+  });
+
+  it("tracks skillguard-managed copies so clean updates succeed while user-edited copies conflict", async () => {
+    const cwd = await createTempDir();
+    await initSkill("tracked-copy", { cwd, silent: true });
+
+    // Initial copy sync creates a managed copy
+    const first = await syncSkills({
+      cwd,
+      agents: ["cursor"],
+      copy: true,
+      silent: true,
+    });
+    expect(first.totals.synced).toBe(1);
+    expect(first.totals.conflicts).toBe(0);
+
+    // Update source skill -> managed copy has not been edited locally, so copy sync should update cleanly
+    const sourceSkillFile = path.join(cwd, ".skills/tracked-copy/SKILL.md");
+    await writeFile(
+      sourceSkillFile,
+      "---\nname: tracked-copy\ndescription: Updated canonical version 2.\n---\n\n# Version 2\n",
+      "utf8"
+    );
+    const second = await syncSkills({
+      cwd,
+      agents: ["cursor"],
+      copy: true,
+      silent: true,
+    });
+    expect(second.totals.conflicts).toBe(0);
+    expect(second.totals.synced).toBe(1);
+    expect(second.targets[0]?.entries[0]?.action).toBe("updated");
+    expect(
+      await readFile(path.join(cwd, ".cursor/skills/tracked-copy/SKILL.md"), "utf8")
+    ).toContain("Version 2");
+
+    // Now user manually edits the copied skill AND source changes -> must conflict
+    await writeFile(
+      path.join(cwd, ".cursor/skills/tracked-copy/local-edit.txt"),
+      "user edit",
+      "utf8"
+    );
+    await writeFile(
+      sourceSkillFile,
+      "---\nname: tracked-copy\ndescription: Updated canonical version 3.\n---\n\n# Version 3\n",
+      "utf8"
+    );
+
+    const third = await syncSkills({
+      cwd,
+      agents: ["cursor"],
+      copy: true,
+      silent: true,
+    });
+    expect(third.totals.conflicts).toBe(1);
+    expect(third.totals.synced).toBe(0);
+    expect(third.targets[0]?.entries[0]?.action).toBe("conflict");
+    expect(
+      await readFile(
+        path.join(cwd, ".cursor/skills/tracked-copy/local-edit.txt"),
+        "utf8"
+      )
+    ).toBe("user edit");
   });
 });

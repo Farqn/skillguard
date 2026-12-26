@@ -2,11 +2,22 @@ import { watch as fsWatch, type FSWatcher } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import pc from "picocolors";
-import { loadConfig } from "../registry.js";
+import {
+  ALL_AGENT_IDS,
+  loadConfig,
+  resolveTargetDirectories,
+  type AgentId,
+} from "../registry.js";
+import { SEVERITY_RANK } from "../security/rules.js";
+import {
+  lstatSafe,
+  normalizePathForCompare,
+  resolveSymlinkTarget,
+} from "../utils/fs.js";
 import { ICONS } from "../utils/icons.js";
 import { lintDirectory, type LintSummary } from "./lint.js";
 import { scanDirectory, type ScanSummary } from "./scan.js";
-import { syncSkills, type SyncSummary } from "./sync.js";
+import { parseAgentList, syncSkills, type SyncSummary } from "./sync.js";
 
 export const DEFAULT_DEBOUNCE_MS = 250;
 
@@ -14,6 +25,7 @@ export interface WatchOptions {
   cwd?: string;
   source?: string;
   failOn?: string;
+  ignoreInlineDirectives?: boolean;
   sync?: boolean;
   agents?: string[];
   all?: boolean;
@@ -32,12 +44,22 @@ export interface WatchCycleErrors {
   sync?: string;
 }
 
+export interface WatchBlockedSkill {
+  skill: string;
+  reason: string;
+  alreadySynced: boolean;
+  syncedViaSymlink: boolean;
+  syncedTargets: string[];
+}
+
 export interface WatchCycleResult {
   timestamp: string;
   triggerFile?: string;
   scan?: ScanSummary;
   lint?: LintSummary;
   sync?: SyncSummary;
+  blockedSkills?: WatchBlockedSkill[];
+  syncSkippedReason?: string;
   errors: WatchCycleErrors;
 }
 
@@ -143,12 +165,77 @@ export async function startWatch(
   let pendingRerun = false;
   let pendingTrigger: string | undefined;
 
+  const inspectSyncedTargetsForSkill = async (
+    skillName: string,
+    skillDirAbs: string
+  ): Promise<{
+    alreadySynced: boolean;
+    syncedViaSymlink: boolean;
+    syncedTargets: string[];
+  }> => {
+    let selectedAgents: AgentId[];
+    let includeOptional: boolean;
+    try {
+      const { config: currentConfig } = await loadConfig(cwd);
+      if (options.all) {
+        selectedAgents = [...ALL_AGENT_IDS];
+      } else if (options.agents && options.agents.length > 0) {
+        selectedAgents = parseAgentList(options.agents);
+      } else {
+        selectedAgents = currentConfig.agents;
+      }
+      includeOptional =
+        options.includeOptional ?? Boolean(currentConfig.includeOptionalDirs);
+    } catch {
+      return { alreadySynced: false, syncedViaSymlink: false, syncedTargets: [] };
+    }
+
+    const normSourceDir = normalizePathForCompare(targetDirAbs);
+    const normSkillDir = normalizePathForCompare(skillDirAbs);
+    const targetDirs = resolveTargetDirectories(selectedAgents, {
+      includeOptional,
+    });
+
+    const syncedTargets: string[] = [];
+    let syncedViaSymlink = false;
+
+    for (const target of targetDirs) {
+      const absTargetDir = path.resolve(cwd, target.dir);
+      if (normalizePathForCompare(absTargetDir) === normSourceDir) {
+        continue;
+      }
+      const destPath = path.join(absTargetDir, skillName);
+      const destStats = await lstatSafe(destPath);
+      if (!destStats) {
+        continue;
+      }
+
+      if (destStats.isSymbolicLink()) {
+        const resolved = await resolveSymlinkTarget(destPath);
+        if (resolved && normalizePathForCompare(resolved) === normSkillDir) {
+          syncedTargets.push(target.dir);
+          syncedViaSymlink = true;
+        }
+      } else if (destStats.isDirectory()) {
+        syncedTargets.push(target.dir);
+      }
+    }
+
+    return {
+      alreadySynced: syncedTargets.length > 0,
+      syncedViaSymlink,
+      syncedTargets,
+    };
+  };
+
   const runCycle = async (triggerFile?: string): Promise<WatchCycleResult> => {
     const timestamp = formatTimestamp(new Date());
     const errors: WatchCycleErrors = {};
     let scanResult: ScanSummary | undefined;
     let lintResult: LintSummary | undefined;
     let syncResult: SyncSummary | undefined;
+    let blockedSkills: WatchBlockedSkill[] | undefined;
+    let syncSkippedReason: string | undefined;
 
     if (!silent) {
       const triggerLabel = triggerFile ? ` (${triggerFile})` : "";
@@ -161,6 +248,7 @@ export async function startWatch(
       scanResult = await scanDirectory(targetDirRel, {
         cwd,
         failOn: options.failOn,
+        ignoreInlineDirectives: Boolean(options.ignoreInlineDirectives),
         silent,
       });
     } catch (err) {
@@ -185,22 +273,88 @@ export async function startWatch(
     }
 
     if (syncEnabled) {
-      try {
-        syncResult = await syncSkills({
-          cwd,
-          source: targetDirRel,
-          agents: options.agents,
-          all: options.all,
-          includeOptional: options.includeOptional,
-          copy: options.copy,
-          clean: options.clean,
-          silent,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        errors.sync = msg;
+      if (errors.scan || !scanResult) {
+        syncSkippedReason = `Sync skipped because security scan failed: ${errors.scan ?? "unknown scan error"}`;
         if (!silent) {
-          console.error(`${ICONS.error} ${pc.red("sync error:")} ${msg}`);
+          console.error(
+            `${ICONS.warning} ${pc.yellow(syncSkippedReason)}`
+          );
+        }
+      } else {
+        const thresholdRank = SEVERITY_RANK[scanResult.failOn];
+        const failingResults = scanResult.results.filter((res) =>
+          res.findings.some((f) => SEVERITY_RANK[f.severity] >= thresholdRank)
+        );
+        const failingSkillNames = new Set(failingResults.map((r) => r.skill));
+
+        if (failingResults.length > 0) {
+          blockedSkills = [];
+          for (const failing of failingResults) {
+            const skillDirAbs = path.resolve(cwd, failing.skillDir);
+            const syncState = await inspectSyncedTargetsForSkill(
+              failing.skill,
+              skillDirAbs
+            );
+            const reason = `Security findings met or exceeded --fail-on ${scanResult.failOn.toLowerCase()} (${failing.verdict}).`;
+            const entry: WatchBlockedSkill = {
+              skill: failing.skill,
+              reason,
+              alreadySynced: syncState.alreadySynced,
+              syncedViaSymlink: syncState.syncedViaSymlink,
+              syncedTargets: syncState.syncedTargets,
+            };
+            blockedSkills.push(entry);
+
+            if (!silent) {
+              console.error(
+                `${ICONS.warning} ${pc.red(pc.bold(`Blocked sync for "${failing.skill}":`))} ${reason}`
+              );
+              if (syncState.alreadySynced) {
+                const targetList = syncState.syncedTargets.join(", ");
+                if (syncState.syncedViaSymlink) {
+                  console.error(
+                    `  ${ICONS.error} ${pc.red(`WARNING: "${failing.skill}" is already symlinked/junctioned into ${targetList}. In symlink mode, changes in ${targetDirRel} are immediately visible to the agent even though watch blocked re-syncing!`)}`
+                  );
+                } else {
+                  console.error(
+                    `  ${ICONS.warning} ${pc.yellow(`WARNING: "${failing.skill}" was previously synced into ${targetList} and has now become unsafe. Existing agent copies were not updated.`)}`
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        const safeSkillCount =
+          scanResult.results.length - failingSkillNames.size;
+
+        if (safeSkillCount > 0) {
+          try {
+            syncResult = await syncSkills({
+              cwd,
+              source: targetDirRel,
+              agents: options.agents,
+              all: options.all,
+              includeOptional: options.includeOptional,
+              copy: options.copy,
+              clean: options.clean,
+              ...(failingSkillNames.size > 0
+                ? { excludeSkills: failingSkillNames }
+                : {}),
+              silent,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            errors.sync = msg;
+            if (!silent) {
+              console.error(`${ICONS.error} ${pc.red("sync error:")} ${msg}`);
+            }
+          }
+        } else {
+          syncSkippedReason = `All discovered skills failed --fail-on ${scanResult.failOn.toLowerCase()}; sync skipped.`;
+          if (!silent) {
+            console.error(`${ICONS.warning} ${pc.yellow(syncSkippedReason)}`);
+          }
         }
       }
     }
@@ -211,6 +365,8 @@ export async function startWatch(
       ...(scanResult ? { scan: scanResult } : {}),
       ...(lintResult ? { lint: lintResult } : {}),
       ...(syncResult ? { sync: syncResult } : {}),
+      ...(blockedSkills && blockedSkills.length > 0 ? { blockedSkills } : {}),
+      ...(syncSkippedReason ? { syncSkippedReason } : {}),
       errors,
     };
 

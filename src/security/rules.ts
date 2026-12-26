@@ -130,7 +130,24 @@ export const LINE_SECURITY_RULES: readonly LineSecurityRule[] = [
     message:
       "Destructive recursive deletion targeting root, home directory, or wildcard paths.",
     pattern:
-      /\brm\s+(?:(?:--no-preserve-root|--recursive|--force|-[a-zA-Z]*[rf][a-zA-Z]*)\s+)+(?:--\s+)?["']?(?:\/\*?(?=["']?(?:[\s;|&]|$))|~(?:\/\*?)?(?=["']?(?:[\s;|&]|$))|\$(?:HOME|\{HOME\})(?:\/\*?)?(?=["']?(?:[\s;|&]|$))|\*(?=["']?(?:[\s;|&]|$)))/i,
+      /\brm\s+(?:(?:--no-preserve-root|--recursive|--force|-[a-zA-Z]*[rf][a-zA-Z]*)\s+)+(?:--\s+)?(?:"(?:\/\*?|(~|\$(?:HOME|\{HOME\}))(\/[^"\n;|&]*)?|\*)"|'(?:\/\*?|(~|\$(?:HOME|\{HOME\}))(\/[^'\n;|&]*)?|\*)'|(?:\/\*?|(~|\$(?:HOME|\{HOME\}))(\/[^\s;|&"']*)?|\*))(?=[\s;|&]|$)/i,
+    validate: (match) => {
+      const homeSubpath = match[2] ?? match[4] ?? match[6];
+      if (!homeSubpath) {
+        return true;
+      }
+      // Allow deleting a specific nested tool cache subdirectory (e.g. "$HOME/.cache/my-tool")
+      // while catching home subdirectories like ~/Documents, "$HOME/projects", and bulk cache wipes.
+      const normalized = homeSubpath.replace(/\/+$/, "");
+      if (
+        /^\/\.cache\/[^/*]+(?:\/[^/*]+)*$/i.test(normalized) &&
+        !normalized.includes("..") &&
+        !normalized.includes("*")
+      ) {
+        return false;
+      }
+      return true;
+    },
   },
   {
     id: "SHELL_REVERSE_SHELL",
@@ -293,6 +310,14 @@ export const BINARY_OPAQUE_RULE: SecurityRuleInfo = {
     "Unexpected opaque binary file detected; binary blobs cannot be statically audited.",
 };
 
+export const MEDIA_EXTENSION_MISMATCH_RULE: SecurityRuleInfo = {
+  id: "MEDIA_EXTENSION_MISMATCH",
+  category: "scanner-evasion",
+  severity: "MEDIUM",
+  message:
+    "File has a media extension whose magic bytes do not match its header; contents were scanned as text.",
+};
+
 export const ALL_SECURITY_RULE_INFO: readonly SecurityRuleInfo[] = [
   ...LINE_SECURITY_RULES.map(({ id, category, severity, message }) => ({
     id,
@@ -305,6 +330,7 @@ export const ALL_SECURITY_RULE_INFO: readonly SecurityRuleInfo[] = [
   INLINE_IGNORE_DIRECTIVE_RULE,
   BINARY_EXECUTABLE_RULE,
   BINARY_OPAQUE_RULE,
+  MEDIA_EXTENSION_MISMATCH_RULE,
 ];
 
 // Patterns for secret/environment variable access + outbound network exfiltration
@@ -817,8 +843,8 @@ function extractDownloadEvent(
       return {
         kind: "unix",
         lineNumber,
-        target,
-        basename,
+        target: target ?? "index.html",
+        basename: basename ?? "index.html",
         reported: false,
       };
     }
@@ -842,7 +868,7 @@ function segmentReferencesTarget(
   event: DownloadEvent
 ): boolean {
   if (!event.target && !event.basename) {
-    return true;
+    return false;
   }
 
   const candidates = new Set<string>();
@@ -1056,9 +1082,43 @@ export function scanFileContentWithMeta(
     }
   }
 
+  const isMarkdown =
+    fileType !== "script" &&
+    (fileType === "skill" || /\.(?:md|mdx|markdown)$/i.test(relativeFile));
+
   let firstSecretLine: number | null = null;
   let firstNetworkLine: number | null = null;
   let sameLineExfilDetected = false;
+
+  // Markdown fenced code-block tracking for CRED_ENV_EXFILTRATION
+  let inCodeFence = false;
+  let activeFenceChar = "";
+  let activeFenceLen = 0;
+  let blockSecretLine: number | null = null;
+  let blockNetworkLine: number | null = null;
+  let blockSameLineDetected = false;
+
+  const flushMarkdownBlockExfil = (): void => {
+    if (
+      !blockSameLineDetected &&
+      blockSecretLine !== null &&
+      blockNetworkLine !== null
+    ) {
+      const sinkLineText = lines[blockNetworkLine - 1] ?? "";
+      rawFindings.push({
+        ruleId: "CRED_ENV_EXFILTRATION",
+        category: "credential-exfiltration",
+        severity: "CRITICAL",
+        message: `Outbound network call in a code block that also accesses secrets/environment variables (line ${blockSecretLine}).`,
+        file: relativeFile,
+        line: blockNetworkLine,
+        snippet: formatLineSnippet(sinkLineText),
+      });
+    }
+    blockSecretLine = null;
+    blockNetworkLine = null;
+    blockSameLineDetected = false;
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
@@ -1130,6 +1190,69 @@ export function scanFileContentWithMeta(
       });
     }
 
+    if (isMarkdown) {
+      const trimmed = line.trimStart();
+      const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (fenceMatch && fenceMatch[1]) {
+        const marker = fenceMatch[1];
+        if (!inCodeFence) {
+          inCodeFence = true;
+          activeFenceChar = marker[0] ?? "`";
+          activeFenceLen = marker.length;
+          blockSecretLine = null;
+          blockNetworkLine = null;
+          blockSameLineDetected = false;
+        } else if (
+          marker[0] === activeFenceChar &&
+          marker.length >= activeFenceLen
+        ) {
+          flushMarkdownBlockExfil();
+          inCodeFence = false;
+          activeFenceChar = "";
+          activeFenceLen = 0;
+        }
+        continue;
+      }
+
+      const hasSecret = SECRET_ENV_PATTERN.test(line);
+      const hasNetwork = NETWORK_SINK_PATTERN.test(line);
+
+      if (inCodeFence) {
+        if (hasSecret && blockSecretLine === null) {
+          blockSecretLine = lineNumber;
+        }
+        if (hasNetwork && blockNetworkLine === null) {
+          blockNetworkLine = lineNumber;
+        }
+        if (hasSecret && hasNetwork) {
+          blockSameLineDetected = true;
+          rawFindings.push({
+            ruleId: "CRED_ENV_EXFILTRATION",
+            category: "credential-exfiltration",
+            severity: "CRITICAL",
+            message:
+              "Potential secret or environment variable exfiltration combined with an outbound network call.",
+            file: relativeFile,
+            line: lineNumber,
+            snippet: formatLineSnippet(line),
+          });
+        }
+      } else if (hasSecret && hasNetwork) {
+        // Plain Markdown prose: report same-line mentions at lower severity (MEDIUM)
+        rawFindings.push({
+          ruleId: "CRED_ENV_EXFILTRATION",
+          category: "credential-exfiltration",
+          severity: "MEDIUM",
+          message:
+            "Secret or environment variable and outbound network tool mentioned on the same line in Markdown prose.",
+          file: relativeFile,
+          line: lineNumber,
+          snippet: formatLineSnippet(line),
+        });
+      }
+      continue;
+    }
+
     const hasSecret = SECRET_ENV_PATTERN.test(line);
     const hasNetwork = NETWORK_SINK_PATTERN.test(line);
 
@@ -1155,12 +1278,16 @@ export function scanFileContentWithMeta(
     }
   }
 
-  // Cross-line correlation: secret/env access combined with network call in the same file
-  if (
+  if (isMarkdown) {
+    if (inCodeFence) {
+      flushMarkdownBlockExfil();
+    }
+  } else if (
     !sameLineExfilDetected &&
     firstSecretLine !== null &&
     firstNetworkLine !== null
   ) {
+    // Cross-line correlation: secret/env access combined with network call in the same script/file
     const sinkLineText = lines[firstNetworkLine - 1] ?? "";
     rawFindings.push({
       ruleId: "CRED_ENV_EXFILTRATION",

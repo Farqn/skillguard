@@ -90,6 +90,10 @@ program
   .option("--dry-run", "Stage, diff, and audit upstream updates without writing files")
   .option("-f, --force", "Bypass the security gate even when blocking findings are detected")
   .option(
+    "--overwrite-local",
+    "Overwrite locally modified skills whose on-disk integrity differs from the lockfile"
+  )
+  .option(
     "--fail-on <level>",
     "Abort updating a skill if findings meet or exceed severity (critical, high, medium, low; default: high or config)"
   )
@@ -103,6 +107,7 @@ program
       opts: {
         dryRun?: boolean;
         force?: boolean;
+        overwriteLocal?: boolean;
         failOn?: string;
         sync?: boolean;
         lockfile?: string;
@@ -113,6 +118,7 @@ program
       const summary = await updateSkills(skill, {
         dryRun: opts.dryRun,
         force: opts.force,
+        overwriteLocal: opts.overwriteLocal,
         failOn: opts.failOn,
         sync: opts.sync,
         lockfile: opts.lockfile,
@@ -285,6 +291,10 @@ program
     "Also sync optional secondary directories (e.g. .agents/skills for Antigravity)"
   )
   .option("--copy", "Copy files instead of creating symlinks/junctions")
+  .option(
+    "--overwrite",
+    "Back up and replace conflicting unmanaged or locally modified target directories"
+  )
   .option("--dry-run", "Preview sync changes without writing to disk")
   .option(
     "--clean",
@@ -297,18 +307,23 @@ program
       all?: boolean;
       includeOptional?: boolean;
       copy?: boolean;
+      overwrite?: boolean;
       dryRun?: boolean;
       clean?: boolean;
     }) => {
-      await syncSkills({
+      const summary = await syncSkills({
         source: opts.source,
         agents: opts.agents ? [opts.agents] : undefined,
         all: opts.all,
         includeOptional: opts.includeOptional,
         copy: opts.copy,
+        overwrite: opts.overwrite,
         dryRun: opts.dryRun,
         clean: opts.clean,
       });
+      if (summary.totals.conflicts > 0) {
+        process.exitCode = 1;
+      }
     }
   );
 
@@ -492,15 +507,26 @@ hookCommand
   .description("Install a managed skillguard pre-commit hook into .git/hooks")
   .option("--skip-lint", "Only run skillguard scan in the hook (skip lint)")
   .option(
-    "-f, --force",
-    "Overwrite an existing pre-commit hook or refresh the managed block"
+    "--no-ignore",
+    "Ignore inline skillguard-ignore directives during pre-commit scans"
   )
-  .action(async (opts: { skipLint?: boolean; force?: boolean }) => {
-    await installHook({
-      skipLint: opts.skipLint,
-      force: opts.force,
-    });
-  });
+  .option(
+    "-f, --force",
+    "Overwrite an existing pre-commit hook (after creating a backup) or refresh the managed block"
+  )
+  .action(
+    async (opts: {
+      skipLint?: boolean;
+      ignore?: boolean;
+      force?: boolean;
+    }) => {
+      await installHook({
+        skipLint: opts.skipLint,
+        noIgnore: opts.ignore === false,
+        force: opts.force,
+      });
+    }
+  );
 
 hookCommand
   .command("uninstall")
@@ -528,6 +554,10 @@ program
     "--fail-on <severity>",
     "Severity threshold for scan reporting (critical, high, medium, low)"
   )
+  .option(
+    "--no-ignore",
+    "Ignore inline skillguard-ignore directives during watch scans"
+  )
   .option("--no-sync", "Disable automatic skillguard sync after changes")
   .option(
     "-a, --agents <list>",
@@ -547,6 +577,7 @@ program
       opts: {
         source?: string;
         failOn?: string;
+        ignore?: boolean;
         sync?: boolean;
         agents?: string;
         all?: boolean;
@@ -570,6 +601,7 @@ program
       await watchSkills(dir, {
         source: opts.source,
         failOn: opts.failOn,
+        ignoreInlineDirectives: opts.ignore === false,
         sync: opts.sync,
         agents: opts.agents ? [opts.agents] : undefined,
         all: opts.all,

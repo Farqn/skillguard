@@ -1,9 +1,15 @@
+import { execFile } from "node:child_process";
 import { chmod, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import pc from "picocolors";
 import { loadConfig, normalizeRelativeDir } from "../registry.js";
-import { ensureDir, lstatSafe } from "../utils/fs.js";
+import { ensureDir, lstatSafe, pathExists } from "../utils/fs.js";
 import { ICONS } from "../utils/icons.js";
+
+const execFileAsync = promisify(execFile);
+
+const POSIX_SHELL_NAMES = new Set(["sh", "bash", "dash", "ash", "ksh", "zsh"]);
 
 export const HOOK_START_MARKER = "# >>> skillguard-hook-start";
 export const HOOK_END_MARKER = "# <<< skillguard-hook-end";
@@ -19,6 +25,7 @@ export interface HookInstallOptions {
   cwd?: string;
   force?: boolean;
   skipLint?: boolean;
+  noIgnore?: boolean;
   silent?: boolean;
 }
 
@@ -27,6 +34,8 @@ export interface HookInstallResult {
   hookPath: string;
   skillsDir: string;
   skipLint: boolean;
+  noIgnore?: boolean;
+  backupPath?: string;
 }
 
 export interface HookUninstallOptions {
@@ -62,14 +71,49 @@ function escapePosixSingleQuoted(value: string): string {
 }
 
 /**
- * Resolves the repository's `.git` directory and `hooks/pre-commit` path by
- * walking upward from `startDir`. Supports both normal `.git` directories and
- * worktree/submodule `.git` pointer files.
+ * Resolves the repository's `.git` directory and effective `hooks/pre-commit`
+ * path. Prefers `git rev-parse --git-path hooks` so `core.hooksPath` (e.g.
+ * Husky) and Git worktrees resolve to the exact directory Git executes, with
+ * an upward `.git` filesystem walk fallback when `git` metadata is minimal.
  */
 export async function locateGitHooks(
   startDir: string = process.cwd()
 ): Promise<GitHookLocation | null> {
-  let current = path.resolve(startDir);
+  const resolvedStart = path.resolve(startDir);
+
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["rev-parse", "--show-toplevel", "--git-dir", "--git-path", "hooks"],
+      {
+        cwd: resolvedStart,
+        timeout: 10_000,
+        windowsHide: true,
+      }
+    );
+    const lines = stdout
+      .replace(/\r\n/g, "\n")
+      .trim()
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+    if (lines.length >= 3) {
+      const repoRoot = path.resolve(resolvedStart, lines[0]!);
+      const gitDir = path.resolve(resolvedStart, lines[1]!);
+      const hooksDir = path.resolve(resolvedStart, lines[2]!);
+      return {
+        repoRoot,
+        gitDir,
+        hooksDir,
+        preCommitPath: path.join(hooksDir, "pre-commit"),
+      };
+    }
+  } catch {
+    // Fall back to upward .git walk (e.g. git unavailable or synthetic fixture dirs)
+  }
+
+  let current = resolvedStart;
 
   while (true) {
     const dotGitPath = path.join(current, ".git");
@@ -92,7 +136,19 @@ export async function locateGitHooks(
       }
 
       if (gitDir) {
-        const hooksDir = path.join(gitDir, "hooks");
+        let commonDir = gitDir;
+        try {
+          const commondirContent = (
+            await readFile(path.join(gitDir, "commondir"), "utf8")
+          ).trim();
+          if (commondirContent.length > 0) {
+            commonDir = path.resolve(gitDir, commondirContent);
+          }
+        } catch {
+          // No commondir file; gitDir itself holds hooks
+        }
+
+        const hooksDir = path.join(commonDir, "hooks");
         return {
           repoRoot: current,
           gitDir,
@@ -117,13 +173,17 @@ export async function locateGitHooks(
 export function buildManagedHookBlock(options: {
   skillsDir: string;
   skipLint?: boolean;
+  noIgnore?: boolean;
 }): string {
   const normalizedDir = normalizeRelativeDir(options.skillsDir) || ".skills";
   const escapedDir = escapePosixSingleQuoted(normalizedDir);
 
-  const commands = ['  _sg_run scan || return 1'];
+  const scanCommand = options.noIgnore
+    ? '    _sg_run scan --no-ignore "$_sg_target" || _sg_status=1'
+    : '    _sg_run scan "$_sg_target" || _sg_status=1';
+  const auditCommands = [scanCommand];
   if (!options.skipLint) {
-    commands.push('  _sg_run lint || return 1');
+    auditCommands.push('    _sg_run lint "$_sg_target" || _sg_status=1');
   }
 
   return [
@@ -134,21 +194,44 @@ export function buildManagedHookBlock(options: {
     "  _sg_staged=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)",
     '  [ -z "$_sg_staged" ] && return 0',
     "",
-    "  _sg_matched=0",
+    "  _sg_indexed_skills=$(git ls-files --cached -- '*/SKILL.md' 'SKILL.md' 2>/dev/null || true)",
+    '  [ -z "$_sg_indexed_skills" ] && return 0',
+    "",
+    '  _sg_skill_dirs=""',
     "  _sg_old_ifs=$IFS",
     "  IFS='",
     "'",
-    "  for _sg_file in $_sg_staged; do",
-    '    case "$_sg_file" in',
-    '      "$_sg_dir"/*|*/SKILL.md|SKILL.md)',
-    "        _sg_matched=1",
+    "  for _sg_skill_md in $_sg_indexed_skills; do",
+    '    if [ "$_sg_skill_md" = "SKILL.md" ]; then',
+    '      _sg_sdir="."',
+    "    else",
+    '      _sg_sdir=${_sg_skill_md%/SKILL.md}',
+    "    fi",
+    "    _sg_dir_hit=0",
+    "    for _sg_file in $_sg_staged; do",
+    '      if [ "$_sg_sdir" = "." ]; then',
+    "        _sg_dir_hit=1",
     "        break",
-    "        ;;",
-    "    esac",
+    "      fi",
+    '      case "$_sg_file" in',
+    '        "$_sg_sdir"/*)',
+    "          _sg_dir_hit=1",
+    "          break",
+    "          ;;",
+    "      esac",
+    "    done",
+    '    if [ "$_sg_dir_hit" -eq 1 ]; then',
+    '      if [ -z "$_sg_skill_dirs" ]; then',
+    '        _sg_skill_dirs="$_sg_sdir"',
+    "      else",
+    '        _sg_skill_dirs="${_sg_skill_dirs}',
+    '$_sg_sdir"',
+    "      fi",
+    "    fi",
     "  done",
     "  IFS=$_sg_old_ifs",
     "",
-    '  [ "$_sg_matched" -eq 0 ] && return 0',
+    '  [ -z "$_sg_skill_dirs" ] && return 0',
     "",
     "  if command -v npx >/dev/null 2>&1 && npx --no-install skillguard --version >/dev/null 2>&1; then",
     '    _sg_run() { npx --no-install skillguard "$@"; }',
@@ -160,8 +243,29 @@ export function buildManagedHookBlock(options: {
     "    return 0",
     "  fi",
     "",
+    '  _sg_tmp=$(mktemp -d "${TMPDIR:-/tmp}/skillguard-hook-XXXXXX") || return 1',
+    "  _sg_status=0",
     '  echo "[skillguard] Auditing staged skill changes..."',
-    ...commands,
+    "",
+    "  _sg_old_ifs=$IFS",
+    "  IFS='",
+    "'",
+    "  for _sg_sdir in $_sg_skill_dirs; do",
+    '    if [ "$_sg_sdir" = "." ]; then',
+    '      _sg_root_name=$(basename "$(pwd)")',
+    '      mkdir -p "$_sg_tmp/$_sg_root_name" || { _sg_status=1; break; }',
+    '      git ls-files --cached -z | git checkout-index -f --prefix="$_sg_tmp/$_sg_root_name/" --stdin -z || { _sg_status=1; break; }',
+    '      _sg_target="$_sg_tmp/$_sg_root_name"',
+    "    else",
+    '      git ls-files --cached -z -- "$_sg_sdir" | git checkout-index -f --prefix="$_sg_tmp/" --stdin -z || { _sg_status=1; break; }',
+    '      _sg_target="$_sg_tmp/$_sg_sdir"',
+    "    fi",
+    ...auditCommands,
+    "  done",
+    "  IFS=$_sg_old_ifs",
+    "",
+    '  [ -n "$_sg_tmp" ] && rm -rf "$_sg_tmp"',
+    "  return $_sg_status",
     "}",
     "skillguard_pre_commit || exit $?",
     HOOK_END_MARKER,
@@ -229,6 +333,88 @@ async function ensureExecutable(filePath: string): Promise<void> {
   }
 }
 
+function inspectHookShebang(content: string): {
+  isShell: boolean;
+  interpreter: string | null;
+} {
+  const firstLine = content.split("\n", 1)[0]?.trim() ?? "";
+  if (!firstLine.startsWith("#!")) {
+    return { isShell: true, interpreter: null };
+  }
+
+  const tokens = firstLine
+    .slice(2)
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+  if (tokens.length === 0) {
+    return { isShell: true, interpreter: null };
+  }
+
+  const baseName = (raw: string): string =>
+    path.posix
+      .basename(raw.replace(/\\/g, "/"))
+      .replace(/\.exe$/i, "")
+      .toLowerCase();
+
+  let interpreter = baseName(tokens[0]!);
+  if (interpreter === "env") {
+    interpreter = "";
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.startsWith("-") || tok.includes("=")) {
+        continue;
+      }
+      interpreter = baseName(tok);
+      break;
+    }
+  }
+
+  if (!interpreter) {
+    return { isShell: false, interpreter: firstLine };
+  }
+
+  return {
+    isShell: POSIX_SHELL_NAMES.has(interpreter),
+    interpreter,
+  };
+}
+
+function insertManagedBlockAfterShebang(
+  normalized: string,
+  block: string
+): string {
+  if (normalized.startsWith("#!")) {
+    const nlIdx = normalized.indexOf("\n");
+    if (nlIdx === -1) {
+      return `${normalized}\n\n${block}\n`;
+    }
+    const shebangLine = normalized.slice(0, nlIdx);
+    const rest = normalized
+      .slice(nlIdx + 1)
+      .replace(/^\n+/, "")
+      .replace(/\n+$/, "");
+    return rest.length > 0
+      ? `${shebangLine}\n\n${block}\n\n${rest}\n`
+      : `${shebangLine}\n\n${block}\n`;
+  }
+
+  const trimmed = normalized.replace(/^\n+/, "").replace(/\n+$/, "");
+  return trimmed.length > 0
+    ? `#!/bin/sh\n\n${block}\n\n${trimmed}\n`
+    : `#!/bin/sh\n\n${block}\n`;
+}
+
+async function allocateHookBackupPath(hookPath: string): Promise<string> {
+  let candidate = `${hookPath}.bak`;
+  let counter = 1;
+  while (await pathExists(candidate)) {
+    candidate = `${hookPath}.bak.${counter}`;
+    counter++;
+  }
+  return candidate;
+}
+
 export async function installHook(
   options: HookInstallOptions = {}
 ): Promise<HookInstallResult> {
@@ -244,8 +430,9 @@ export async function installHook(
   const { config } = await loadConfig(cwd);
   const skillsDir = normalizeRelativeDir(config.sourceDir) || ".skills";
   const skipLint = Boolean(options.skipLint);
+  const noIgnore = Boolean(options.noIgnore);
   const force = Boolean(options.force);
-  const block = buildManagedHookBlock({ skillsDir, skipLint });
+  const block = buildManagedHookBlock({ skillsDir, skipLint, noIgnore });
 
   await ensureDir(git.hooksDir);
 
@@ -259,6 +446,7 @@ export async function installHook(
   }
 
   let action: HookInstallResult["action"];
+  let backupPath: string | undefined;
 
   if (existingContent === null) {
     await writeFile(git.preCommitPath, `#!/bin/sh\n\n${block}\n`, "utf8");
@@ -285,15 +473,21 @@ export async function installHook(
         action = "updated";
       }
     } else if (force) {
+      if (!isEffectivelyEmptyHook(normalized)) {
+        backupPath = await allocateHookBackupPath(git.preCommitPath);
+        await writeFile(backupPath, existingContent, "utf8");
+      }
       await writeFile(git.preCommitPath, `#!/bin/sh\n\n${block}\n`, "utf8");
       await ensureExecutable(git.preCommitPath);
       action = "installed";
     } else {
-      const trimmedExisting = normalized.replace(/\n+$/, "");
-      const combined =
-        trimmedExisting.length > 0
-          ? `${trimmedExisting}\n\n${block}\n`
-          : `#!/bin/sh\n\n${block}\n`;
+      const shebang = inspectHookShebang(normalized);
+      if (!shebang.isShell) {
+        throw new Error(
+          `Existing pre-commit hook uses a non-shell interpreter (${shebang.interpreter ?? "unknown"}). Refusing to inject POSIX sh code into it. Invoke "skillguard scan" manually from that hook, or pass --force to back it up and replace it with a managed shell hook.`
+        );
+      }
+      const combined = insertManagedBlockAfterShebang(normalized, block);
       await writeFile(git.preCommitPath, combined, "utf8");
       await ensureExecutable(git.preCommitPath);
       action = "appended";
@@ -305,12 +499,20 @@ export async function installHook(
     hookPath: git.preCommitPath,
     skillsDir,
     skipLint,
+    ...(noIgnore ? { noIgnore: true } : {}),
+    ...(backupPath ? { backupPath } : {}),
   };
 
   if (!options.silent) {
     const relHook = path.relative(cwd, git.preCommitPath).replace(/\\/g, "/");
     const modeLabel = skipLint ? "scan only (--skip-lint)" : "scan + lint";
     console.log();
+    if (backupPath) {
+      const relBackup = path.relative(cwd, backupPath).replace(/\\/g, "/");
+      console.log(
+        `${ICONS.note} Backed up existing pre-commit hook to ${pc.cyan(relBackup)}.`
+      );
+    }
     if (action === "already-installed") {
       console.log(
         `${ICONS.note} skillguard pre-commit hook is already installed at ${pc.cyan(relHook)}.`

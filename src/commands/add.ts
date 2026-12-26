@@ -3,6 +3,7 @@ import path from "node:path";
 import pc from "picocolors";
 import {
   discoverSkills,
+  isValidKebabCase,
   parseSkillFile,
   SKILL_FILENAME,
   type DiscoveredSkill,
@@ -21,8 +22,17 @@ import {
   SEVERITY_RANK,
   type SecuritySeverity,
 } from "../security/rules.js";
-import { copyDirectorySafe, ensureDir, pathExists, removeEntry } from "../utils/fs.js";
 import {
+  copyDirectorySafe,
+  ensureDir,
+  findDirectoriesNamed,
+  INSTALL_SKIPPED_DIRS,
+  normalizePathForCompare,
+  pathExists,
+  removeEntry,
+} from "../utils/fs.js";
+import {
+  extractRepoNameFromUrl,
   parseSkillSource,
   stageSourceToTemp,
   validateNoEscapingSymlinks,
@@ -69,6 +79,7 @@ export interface AddSummary {
   shouldFail: boolean;
   lockfileUpdated: boolean;
   installed: string[];
+  warnings?: string[];
   audits: StagedSkillAudit[];
 }
 
@@ -163,6 +174,33 @@ export async function addSkills(
       );
     }
 
+    // For root-level skills in a cloned Git repo (where stageSourceToTemp clones into "repo"),
+    // resolve the skill name from valid frontmatter `name`, falling back to the repository name.
+    if (
+      parsedSource.kind === "git" &&
+      !parsedSource.subpath &&
+      discovered.length === 1 &&
+      normalizePathForCompare(discovered[0]!.skillDir) ===
+        normalizePathForCompare(staged.stagedTargetDir)
+    ) {
+      const rootSkill = discovered[0]!;
+      const parsedRoot = await parseSkillFile(rootSkill.skillFile);
+      const rawFmName =
+        typeof parsedRoot.frontmatter?.["name"] === "string"
+          ? parsedRoot.frontmatter["name"].trim()
+          : "";
+      const resolvedName =
+        rawFmName.length > 0 && isValidKebabCase(rawFmName)
+          ? rawFmName
+          : (extractRepoNameFromUrl(parsedSource.repoUrl) ?? rootSkill.name);
+
+      validateSkillNameSafe(resolvedName);
+      discovered[0] = {
+        ...rootSkill,
+        name: resolvedName,
+      };
+    }
+
     let selected: DiscoveredSkill[];
     if (options.skill) {
       const match = discovered.find((s) => s.name === options.skill);
@@ -178,9 +216,31 @@ export async function addSkills(
     }
 
     // Path traversal and escaping symlink guard on every candidate
+    const warnings: string[] = [];
+    const nodeModulesSet = new Set(["node_modules"]);
     for (const candidate of selected) {
       validateSkillNameSafe(candidate.name);
       await validateNoEscapingSymlinks(candidate.skillDir);
+
+      const relSkill = path
+        .relative(staged.stagedTargetDir, candidate.skillDir)
+        .replace(/\\/g, "/");
+      const fromLocalStaging = (staged.skippedNodeModulesPaths ?? []).filter(
+        (p) =>
+          relSkill === "" ||
+          relSkill === "." ||
+          p === `${relSkill}/node_modules` ||
+          p.startsWith(`${relSkill}/`)
+      );
+      const fromStagedTree = await findDirectoriesNamed(
+        candidate.skillDir,
+        nodeModulesSet
+      );
+      if (fromLocalStaging.length > 0 || fromStagedTree.length > 0) {
+        warnings.push(
+          `Source for skill "${candidate.name}" contains node_modules/ which is excluded from scanning and installation.`
+        );
+      }
     }
 
     // Audit staged skills with scan, lint, and budget engines
@@ -195,8 +255,12 @@ export async function addSkills(
         flagInlineIgnoreDirectives: true,
       });
       const parsedSkill = await parseSkillFile(candidate.skillFile);
-      const lint = await lintSkill(parsedSkill, staged.tempRoot);
-      const budget = estimateSkillBudget(parsedSkill);
+      const effectiveParsed =
+        parsedSkill.folderName === candidate.name
+          ? parsedSkill
+          : { ...parsedSkill, folderName: candidate.name };
+      const lint = await lintSkill(effectiveParsed, staged.tempRoot);
+      const budget = estimateSkillBudget(effectiveParsed);
 
       const blockedByScan = scan.findings.some(
         (f) => SEVERITY_RANK[f.severity] >= thresholdRank
@@ -225,6 +289,7 @@ export async function addSkills(
         shouldFail: true,
         lockfileUpdated: false,
         installed: [],
+        ...(warnings.length > 0 ? { warnings } : {}),
         audits,
       };
 
@@ -272,7 +337,9 @@ export async function addSkills(
         if (await pathExists(targetSkillDir)) {
           await removeEntry(targetSkillDir);
         }
-        await copyDirectorySafe(candidate.skillDir, targetSkillDir);
+        await copyDirectorySafe(candidate.skillDir, targetSkillDir, {
+          skipNames: INSTALL_SKIPPED_DIRS,
+        });
         installed.push(candidate.name);
         installedDiscovered.push({
           name: candidate.name,
@@ -340,6 +407,7 @@ export async function addSkills(
       shouldFail: false,
       lockfileUpdated,
       installed,
+      ...(warnings.length > 0 ? { warnings } : {}),
       audits,
     };
 
@@ -451,6 +519,11 @@ function printAddSummary(summary: AddSummary): void {
     console.log(
       `${ICONS.warning} ${pc.yellow(`${totalInlineDirectives} inline skillguard-ignore directive${totalInlineDirectives === 1 ? "" : "s"} detected in staged source and ignored`)}`
     );
+  }
+  if (summary.warnings && summary.warnings.length > 0) {
+    for (const warning of summary.warnings) {
+      console.log(`${ICONS.warning} ${pc.yellow(warning)}`);
+    }
   }
 
   if (summary.blocked) {

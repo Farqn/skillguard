@@ -25,6 +25,8 @@ import {
   validateSkillNameSafe,
 } from "../utils/fetch-source.js";
 import {
+  findDirectoriesNamed,
+  INSTALL_SKIPPED_DIRS,
   normalizePathForCompare,
   pathExists,
   replaceDirectoryAtomically,
@@ -42,6 +44,7 @@ export interface UpdateOptions {
   lockfile?: string;
   failOn?: string;
   force?: boolean;
+  overwriteLocal?: boolean;
   dryRun?: boolean;
   sync?: boolean;
   json?: boolean;
@@ -55,6 +58,7 @@ export type UpdateSkillStatus =
   | "UPDATED"
   | "WOULD UPDATE"
   | "BLOCKED"
+  | "FAILED"
   | "SKIPPED";
 
 export interface SkillFileDiff {
@@ -76,6 +80,8 @@ export interface SkillUpdateResult {
   lint?: SkillLintResult;
   budget?: SkillBudgetReport;
   forced?: boolean;
+  localModified?: boolean;
+  warnings?: string[];
   reason?: string;
 }
 
@@ -93,6 +99,7 @@ export interface UpdateSummary {
     upToDate: number;
     blocked: number;
     skipped: number;
+    failed?: number;
   };
   results: SkillUpdateResult[];
 }
@@ -140,6 +147,7 @@ export async function updateSkills(
   );
   const dryRun = Boolean(options.dryRun);
   const force = Boolean(options.force);
+  const overwriteLocal = Boolean(options.overwriteLocal);
   const thresholdRank = SEVERITY_RANK[failOn];
 
   if (skillArg !== undefined) {
@@ -232,14 +240,38 @@ export async function updateSkills(
       );
     }
 
-    const parsedSource = await parseSkillSource(source.spec, cwd);
-    const staged = await stageSourceToTemp(parsedSource);
+    const installedExists = await pathExists(installedDir);
+    const installedIntegrity = installedExists
+      ? await computeSkillIntegrity(installedDir)
+      : { integrity: "", files: {} };
 
-    if (options.onTempDirCreated) {
-      options.onTempDirCreated(staged.tempRoot);
+    if (
+      installedExists &&
+      installedIntegrity.integrity !== entry.integrity &&
+      !overwriteLocal
+    ) {
+      results.push({
+        skill: name,
+        status: "SKIPPED",
+        sourceSpec: source.spec,
+        previousIntegrity: installedIntegrity.integrity,
+        ...(source.ref ? { previousRef: source.ref } : {}),
+        localModified: true,
+        reason:
+          "Local modifications detected (installed files differ from lockfile). Pass --overwrite-local to replace local changes.",
+      });
+      continue;
     }
 
+    let staged: Awaited<ReturnType<typeof stageSourceToTemp>> | null = null;
     try {
+      const parsedSource = await parseSkillSource(source.spec, cwd);
+      staged = await stageSourceToTemp(parsedSource);
+
+      if (options.onTempDirCreated) {
+        options.onTempDirCreated(staged.tempRoot);
+      }
+
       const discovered = await discoverStagedSkillsRecursive(
         staged.stagedTargetDir
       );
@@ -266,11 +298,28 @@ export async function updateSkills(
       validateSkillNameSafe(match.name);
       await validateNoEscapingSymlinks(match.skillDir);
 
+      const candidateWarnings: string[] = [];
+      const relMatch = path
+        .relative(staged.stagedTargetDir, match.skillDir)
+        .replace(/\\/g, "/");
+      const fromLocalStaging = (staged.skippedNodeModulesPaths ?? []).filter(
+        (p) =>
+          relMatch === "" ||
+          relMatch === "." ||
+          p === `${relMatch}/node_modules` ||
+          p.startsWith(`${relMatch}/`)
+      );
+      const fromStagedTree = await findDirectoriesNamed(
+        match.skillDir,
+        new Set(["node_modules"])
+      );
+      if (fromLocalStaging.length > 0 || fromStagedTree.length > 0) {
+        candidateWarnings.push(
+          `Upstream source for skill "${name}" contains node_modules/ which is excluded from scanning and installation.`
+        );
+      }
+
       const stagedIntegrity = await computeSkillIntegrity(match.skillDir);
-      const installedExists = await pathExists(installedDir);
-      const installedIntegrity = installedExists
-        ? await computeSkillIntegrity(installedDir)
-        : { integrity: "", files: {} };
 
       const diff = diffFileMaps(installedIntegrity.files, stagedIntegrity.files);
       const newRef =
@@ -294,6 +343,7 @@ export async function updateSkills(
           newIntegrity: stagedIntegrity.integrity,
           ...(source.ref ? { previousRef: source.ref } : {}),
           ...(newRef ? { newRef } : {}),
+          ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
         });
         continue;
       }
@@ -330,6 +380,7 @@ export async function updateSkills(
           lint,
           budget,
           forced: false,
+          ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
           reason: `Upstream update contains security findings at or above --fail-on ${failOn.toLowerCase()}.`,
         });
         continue;
@@ -351,11 +402,14 @@ export async function updateSkills(
           lint,
           budget,
           forced: blockedByScan && force,
+          ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
         });
         continue;
       }
 
-      await replaceDirectoryAtomically(match.skillDir, installedDir);
+      await replaceDirectoryAtomically(match.skillDir, installedDir, {
+        skipNames: INSTALL_SKIPPED_DIRS,
+      });
 
       const now = new Date().toISOString();
       const nextSource: SkillLockSource = {
@@ -387,9 +441,28 @@ export async function updateSkills(
         lint,
         budget,
         forced: blockedByScan && force,
+        ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (skillArg !== undefined && /Security violation/i.test(message)) {
+        throw err;
+      }
+      shouldFail = true;
+      results.push({
+        skill: name,
+        status: "FAILED",
+        sourceSpec: source.spec,
+        previousIntegrity: installedExists
+          ? installedIntegrity.integrity
+          : entry.integrity,
+        ...(source.ref ? { previousRef: source.ref } : {}),
+        reason: message,
       });
     } finally {
-      await staged.cleanup();
+      if (staged) {
+        await staged.cleanup();
+      }
     }
   }
 
@@ -405,7 +478,8 @@ export async function updateSkills(
 
   results.sort((a, b) => compareCodeUnit(a.skill, b.skill));
 
-  const counts = {
+  let failedCount = 0;
+  const counts: UpdateSummary["counts"] = {
     updated: 0,
     wouldUpdate: 0,
     upToDate: 0,
@@ -426,10 +500,16 @@ export async function updateSkills(
       case "BLOCKED":
         counts.blocked++;
         break;
+      case "FAILED":
+        failedCount++;
+        break;
       case "SKIPPED":
         counts.skipped++;
         break;
     }
+  }
+  if (failedCount > 0) {
+    counts.failed = failedCount;
   }
 
   const summary: UpdateSummary = {
@@ -473,6 +553,8 @@ function formatUpdateStatusBadge(status: UpdateSkillStatus): string {
       return pc.bgGreen(pc.black(" UP TO DATE "));
     case "BLOCKED":
       return pc.bgRed(pc.white(" BLOCKED "));
+    case "FAILED":
+      return pc.bgRed(pc.white(" FAILED "));
     case "SKIPPED":
       return pc.dim("SKIPPED");
   }
@@ -532,6 +614,11 @@ function printUpdateSummary(summary: UpdateSummary): void {
       continue;
     }
 
+    if (item.status === "FAILED" && item.reason) {
+      console.log(`           ${ICONS.error} ${pc.red(item.reason)}`);
+      continue;
+    }
+
     if (item.diff) {
       for (const file of item.diff.added) {
         console.log(`           ${pc.green("+")} ${file} ${pc.dim("(added)")}`);
@@ -567,6 +654,12 @@ function printUpdateSummary(summary: UpdateSummary): void {
         console.log(
           `           ${icon} ${pc.dim(`[lint:${diag.rule}]`)} ${diag.message}`
         );
+      }
+    }
+
+    if (item.warnings && item.warnings.length > 0) {
+      for (const warning of item.warnings) {
+        console.log(`           ${ICONS.warning} ${pc.yellow(warning)}`);
       }
     }
 
@@ -607,12 +700,15 @@ function printUpdateSummary(summary: UpdateSummary): void {
   if (summary.counts.blocked > 0) {
     parts.push(pc.red(`${summary.counts.blocked} blocked`));
   }
+  if ((summary.counts.failed ?? 0) > 0) {
+    parts.push(pc.red(`${summary.counts.failed} failed`));
+  }
   if (summary.counts.skipped > 0) {
     parts.push(pc.dim(`${summary.counts.skipped} skipped`));
   }
 
   const footerIcon =
-    summary.counts.blocked > 0
+    summary.counts.blocked > 0 || (summary.counts.failed ?? 0) > 0
       ? ICONS.error
       : summary.dryRun
         ? ICONS.note
